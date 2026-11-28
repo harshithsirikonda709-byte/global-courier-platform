@@ -11,7 +11,22 @@ Frontend application for the Courier Management System, built using Next.js.
 
 ## Getting Started
 
-First, install dependencies:
+Install dependencies:
 
-```bash
 npm install
+
+Start the development server:
+
+npm run dev
+
+Open http://localhost:3000 in your browser.
+
+## Backend Integration
+
+Configure `.env.local`:
+
+NEXT_PUBLIC_API_BASE_URL=http://localhost:8000
+
+## Learn More
+
+https://nextjs.org/docs
