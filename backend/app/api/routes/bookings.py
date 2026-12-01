@@ -119,6 +119,8 @@ def to_booking_response(row: dict[str, Any]) -> BookingResponse:
         actual_width_cm=float(row["actual_width_cm"]) if row.get("actual_width_cm") is not None else None,
         actual_height_cm=float(row["actual_height_cm"]) if row.get("actual_height_cm") is not None else None,
         packaging_status=row.get("packaging_status"),
+        packaging_condition=row.get("packaging_condition"),
+        inspection_notes=row.get("inspection_notes"),
         estimated_price=float(row["estimated_price"]) if row.get("estimated_price") is not None else None,
         final_price=float(row["final_price"]) if row.get("final_price") is not None else None,
         created_at=row["created_at"],

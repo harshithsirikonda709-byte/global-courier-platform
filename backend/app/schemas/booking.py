@@ -73,13 +73,15 @@ class BookingResponse(BaseModel):
     parcel: ParcelDetails
     special_instructions: str | None = None
 
-    # Day 4 fields
+    # Day 4 / Day 5 fields
     assigned_driver_id: str | None = None
     actual_weight_kg: float | None = None
     actual_length_cm: float | None = None
     actual_width_cm: float | None = None
     actual_height_cm: float | None = None
     packaging_status: str | None = None
+    packaging_condition: str | None = None
+    inspection_notes: str | None = None
     estimated_price: float | None = None
     final_price: float | None = None
 
@@ -106,6 +108,56 @@ class PackagingStatus(str, Enum):
     DAMAGED = "DAMAGED"
 
 
+class PackagingCondition(str, Enum):
+    INTACT = "INTACT"
+    MINOR_WEAR = "MINOR_WEAR"
+    DAMAGED = "DAMAGED"
+    UNSAFE = "UNSAFE"
+
+
+class VehicleType(str, Enum):
+    BIKE = "BIKE"
+    SCOOTER = "SCOOTER"
+    VAN = "VAN"
+    TRUCK = "TRUCK"
+
+
+class PickupExecutiveCreateRequest(BaseModel):
+    user_id: str = Field(min_length=36, max_length=36, description="Supabase Auth user UUID")
+    employee_code: str = Field(min_length=3, max_length=32, description="Unique executive employee code")
+    full_name: str = Field(min_length=2, max_length=120)
+    phone: str = Field(min_length=7, max_length=20)
+    vehicle_type: VehicleType = VehicleType.BIKE
+    vehicle_number: str | None = Field(default=None, max_length=32)
+    service_city: str = Field(min_length=2, max_length=100)
+    service_state: str = Field(min_length=2, max_length=100)
+
+
+class PickupExecutiveUpdateRequest(BaseModel):
+    phone: str = Field(min_length=7, max_length=20)
+    vehicle_type: VehicleType = VehicleType.BIKE
+    vehicle_number: str | None = Field(default=None, max_length=32)
+
+
+class PickupExecutiveResponse(BaseModel):
+    user_id: str
+    employee_code: str
+    full_name: str
+    phone: str
+    vehicle_type: VehicleType
+    vehicle_number: str | None = None
+    service_city: str
+    service_state: str
+    is_active: bool
+    created_at: datetime | None = None
+    updated_at: datetime | None = None
+
+
+class PickupExecutiveListResponse(BaseModel):
+    items: list[PickupExecutiveResponse]
+    total: int
+
+
 class PickupAssignRequest(BaseModel):
     driver_id: str = Field(min_length=36, max_length=36, description="UUID of the assigned pickup executive")
 
@@ -124,6 +176,8 @@ class ParcelInspectRequest(BaseModel):
     actual_width_cm: float = Field(gt=0, le=500, description="Inspected width in centimeters")
     actual_height_cm: float = Field(gt=0, le=500, description="Inspected height in centimeters")
     packaging_status: PackagingStatus = Field(description="Packaging status determined during inspection")
+    packaging_condition: PackagingCondition = Field(default=PackagingCondition.INTACT, description="Physical packaging condition")
+    inspection_notes: str | None = Field(default=None, max_length=1000, description="Detailed inspection observations")
     special_instructions: str | None = Field(default=None, max_length=1000, description="Updated handling instructions")
 
 
@@ -136,8 +190,25 @@ class ParcelInspectResponse(BaseModel):
     actual_width_cm: float
     actual_height_cm: float
     packaging_status: str
+    packaging_condition: str
+    inspection_notes: str | None = None
     final_price: float
     message: str = "Parcel inspection completed and final price computed successfully"
+
+
+class ParcelInspectionRecordResponse(BaseModel):
+    id: str
+    booking_id: str
+    inspector_id: str
+    actual_weight_kg: float
+    actual_length_cm: float
+    actual_width_cm: float
+    actual_height_cm: float
+    packaging_condition: PackagingCondition
+    packaging_status: PackagingStatus
+    inspection_notes: str | None = None
+    calculated_final_price: float
+    inspected_at: datetime
 
 
 class BookingStatusUpdateRequest(BaseModel):

@@ -12,8 +12,11 @@ from app.schemas.booking import (
     BookingStatusUpdateRequest,
     BookingStatusUpdateResponse,
     ParcelCategory,
+    ParcelInspectionRecordResponse,
     ParcelInspectRequest,
     ParcelInspectResponse,
+    PickupExecutiveResponse,
+    PickupExecutiveUpdateRequest,
 )
 from app.services.pricing import calculate_pricing
 from app.services.supabase import SupabaseClient, SupabaseError
@@ -97,6 +100,8 @@ async def inspect_parcel(
             packaging_status=data.packaging_status.value,
             final_price=pricing.total_price,
             special_instructions=data.special_instructions,
+            packaging_condition=data.packaging_condition.value,
+            inspection_notes=data.inspection_notes,
         )
 
         return ParcelInspectResponse(
@@ -108,6 +113,8 @@ async def inspect_parcel(
             actual_width_cm=float(updated_row["actual_width_cm"]),
             actual_height_cm=float(updated_row["actual_height_cm"]),
             packaging_status=str(updated_row["packaging_status"]),
+            packaging_condition=str(updated_row.get("packaging_condition") or data.packaging_condition.value),
+            inspection_notes=updated_row.get("inspection_notes", data.inspection_notes),
             final_price=float(updated_row["final_price"]),
             message="Parcel inspection completed and final price computed successfully",
         )
@@ -175,3 +182,71 @@ async def update_delivery_status(
         raise
     except SupabaseError as exc:
         raise HTTPException(status_code=502, detail=f"Failed to update booking status: {exc}")
+
+
+@router.get("/profile", response_model=PickupExecutiveResponse)
+async def get_driver_profile(
+    token: str = Depends(bearer_token),
+    driver_id: str = Depends(current_user_id),
+    _driver: dict[str, Any] = Depends(require_driver),
+) -> PickupExecutiveResponse:
+    """Retrieve the authenticated pickup executive's profile."""
+    try:
+        row = await SupabaseClient(get_settings()).get_executive_profile(token, driver_id)
+        if not row:
+            raise HTTPException(status_code=404, detail="Pickup executive profile not found")
+        return PickupExecutiveResponse(**row)
+    except HTTPException:
+        raise
+    except SupabaseError as exc:
+        raise HTTPException(status_code=502, detail=f"Database query failed: {exc}")
+
+
+@router.put("/profile", response_model=PickupExecutiveResponse)
+async def update_driver_profile(
+    data: PickupExecutiveUpdateRequest,
+    token: str = Depends(bearer_token),
+    driver_id: str = Depends(current_user_id),
+    _driver: dict[str, Any] = Depends(require_driver),
+) -> PickupExecutiveResponse:
+    """Update permitted contact and vehicle details of the authenticated pickup executive."""
+    try:
+        row = await SupabaseClient(get_settings()).update_executive_profile(
+            token,
+            driver_id,
+            {
+                "phone": data.phone,
+                "vehicle_type": data.vehicle_type.value,
+                "vehicle_number": data.vehicle_number,
+            },
+        )
+        if not row:
+            raise HTTPException(status_code=404, detail="Pickup executive profile not found or inactive")
+        return PickupExecutiveResponse(**row)
+    except HTTPException:
+        raise
+    except SupabaseError as exc:
+        raise HTTPException(status_code=502, detail=f"Failed to update pickup executive profile: {exc}")
+
+
+@router.get("/bookings/{booking_id}/inspections", response_model=list[ParcelInspectionRecordResponse])
+async def get_driver_booking_inspections(
+    booking_id: str,
+    token: str = Depends(bearer_token),
+    driver_id: str = Depends(current_user_id),
+    _driver: dict[str, Any] = Depends(require_driver),
+) -> list[ParcelInspectionRecordResponse]:
+    """Retrieve parcel inspection records for a booking assigned to the executive."""
+    client = SupabaseClient(get_settings())
+    try:
+        booking = await client.get_booking_admin(token, booking_id)
+        if not booking:
+            raise HTTPException(status_code=404, detail="Booking not found")
+        if str(booking.get("assigned_driver_id")) != driver_id:
+            raise HTTPException(status_code=403, detail="Forbidden: Booking is not assigned to you")
+        rows = await client.list_parcel_inspections(token, booking_id)
+        return [ParcelInspectionRecordResponse(**row) for row in rows]
+    except HTTPException:
+        raise
+    except SupabaseError as exc:
+        raise HTTPException(status_code=502, detail=f"Database query failed: {exc}")

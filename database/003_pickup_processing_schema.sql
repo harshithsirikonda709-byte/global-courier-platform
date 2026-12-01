@@ -1,8 +1,8 @@
 -- Migration 003: Pickup Assignment, Parcel Inspection, & Status Transitions
--- Day 4: Administrative & Pickup Executive authorized operations
+-- Hardened so only authorized administrators, active pickup executives, or service_role can invoke operations.
 begin;
 
--- 1. Driver RLS Policy: Drivers can view bookings assigned to them
+-- 1. Driver RLS Policy: Assigned pickup executives can view bookings assigned to them
 drop policy if exists "Drivers view assigned bookings" on public.bookings;
 create policy "Drivers view assigned bookings" on public.bookings
   for select to authenticated
@@ -20,7 +20,13 @@ set search_path = ''
 as $$
 declare
   v_booking public.bookings;
+  v_app_role text := coalesce(auth.jwt() -> 'app_metadata' ->> 'role', '');
 begin
+  if current_user not in ('postgres', 'service_role') and v_app_role <> 'admin' then
+    raise exception 'Forbidden: Administrator authorization required to assign pickup executives'
+      using errcode = '42501';
+  end if;
+
   update public.bookings
   set assigned_driver_id = p_driver_id,
       status = 'PICKUP_ASSIGNED',
@@ -56,15 +62,27 @@ set search_path = ''
 as $$
 declare
   v_booking public.bookings;
+  v_app_role text := coalesce(auth.jwt() -> 'app_metadata' ->> 'role', '');
+  v_is_privileged boolean := (current_user in ('postgres', 'service_role') or v_app_role = 'admin');
+  v_is_driver boolean := (v_app_role in ('driver', 'pickup_executive'));
 begin
+  if not v_is_privileged and not v_is_driver then
+    raise exception 'Forbidden: Authorized pickup executive or administrator required'
+      using errcode = '42501';
+  end if;
+
   -- Validate packaging status
   if p_packaging_status not in ('ORIGINAL', 'REPACKAGED', 'CUSTOM_CRATING', 'DAMAGED') then
     raise exception 'Invalid packaging status: %', p_packaging_status;
   end if;
 
-  -- Validate measurements
+  -- Validate measurements and price
   if p_actual_weight <= 0 or p_actual_length <= 0 or p_actual_width <= 0 or p_actual_height <= 0 then
     raise exception 'Actual weight and dimensions must be greater than zero';
+  end if;
+
+  if p_final_price < 0 then
+    raise exception 'Final price cannot be negative';
   end if;
 
   update public.bookings
@@ -78,7 +96,10 @@ begin
       status = 'PICKED_UP',
       updated_at = now()
   where id = p_booking_id
-    and (assigned_driver_id = p_driver_id or auth.uid() = assigned_driver_id)
+    and (
+      (v_is_privileged and assigned_driver_id = p_driver_id)
+      or (not v_is_privileged and assigned_driver_id = auth.uid() and p_driver_id = auth.uid())
+    )
     and status = 'PICKUP_ASSIGNED'
   returning * into v_booking;
 
@@ -104,10 +125,22 @@ as $$
 declare
   v_booking public.bookings;
   v_current_status text;
+  v_app_role text := coalesce(auth.jwt() -> 'app_metadata' ->> 'role', '');
+  v_is_privileged boolean := (current_user in ('postgres', 'service_role') or v_app_role = 'admin');
+  v_is_driver boolean := (v_app_role in ('driver', 'pickup_executive'));
 begin
+  if not v_is_privileged and not v_is_driver then
+    raise exception 'Forbidden: Authorized pickup executive or administrator required'
+      using errcode = '42501';
+  end if;
+
   select status into v_current_status
   from public.bookings
-  where id = p_booking_id and (assigned_driver_id = p_driver_id or auth.uid() = assigned_driver_id);
+  where id = p_booking_id
+    and (
+      (v_is_privileged and assigned_driver_id = p_driver_id)
+      or (not v_is_privileged and assigned_driver_id = auth.uid() and p_driver_id = auth.uid())
+    );
 
   if not found then
     raise exception 'Booking not found or not assigned to this driver';
@@ -120,8 +153,8 @@ begin
     raise exception 'Cannot transition from IN_TRANSIT to %', p_new_status;
   elsif v_current_status = 'OUT_FOR_DELIVERY' and p_new_status not in ('DELIVERED', 'CANCELLED') then
     raise exception 'Cannot transition from OUT_FOR_DELIVERY to %', p_new_status;
-  elsif v_current_status in ('DELIVERED', 'CANCELLED') then
-    raise exception 'Cannot modify terminal booking status %', v_current_status;
+  elsif v_current_status in ('PENDING_PICKUP', 'PICKUP_ASSIGNED', 'DELIVERED', 'CANCELLED') then
+    raise exception 'Cannot transition booking from status % via workflow updater', v_current_status;
   end if;
 
   update public.bookings
@@ -134,7 +167,11 @@ begin
 end;
 $$;
 
--- Grants
+-- Revoke PUBLIC & anon defaults, grant execute only to authenticated (verified internally) & service_role
+revoke all on function public.assign_pickup_executive(uuid, uuid) from public, anon;
+revoke all on function public.inspect_parcel_and_pickup(uuid, uuid, numeric, numeric, numeric, numeric, text, numeric, text) from public, anon;
+revoke all on function public.update_booking_workflow_status(uuid, uuid, text) from public, anon;
+
 grant execute on function public.assign_pickup_executive(uuid, uuid) to authenticated, service_role;
 grant execute on function public.inspect_parcel_and_pickup(uuid, uuid, numeric, numeric, numeric, numeric, text, numeric, text) to authenticated, service_role;
 grant execute on function public.update_booking_workflow_status(uuid, uuid, text) to authenticated, service_role;

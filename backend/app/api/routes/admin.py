@@ -10,8 +10,12 @@ from app.schemas.booking import (
     BookingListResponse,
     BookingResponse,
     BookingStatus,
+    ParcelInspectionRecordResponse,
     PickupAssignRequest,
     PickupAssignResponse,
+    PickupExecutiveCreateRequest,
+    PickupExecutiveListResponse,
+    PickupExecutiveResponse,
 )
 from app.services.supabase import SupabaseClient, SupabaseError
 
@@ -103,3 +107,51 @@ async def assign_pickup_executive(
         raise
     except SupabaseError as exc:
         raise HTTPException(status_code=502, detail=f"Failed to assign pickup executive: {exc}")
+
+
+@router.get("/executives", response_model=PickupExecutiveListResponse)
+async def list_pickup_executives(
+    active_only: bool = Query(default=True, description="Filter by active executives"),
+    token: str = Depends(bearer_token),
+    _admin: dict[str, Any] = Depends(require_admin),
+) -> PickupExecutiveListResponse:
+    """List registered pickup executives."""
+    try:
+        rows = await SupabaseClient(get_settings()).list_pickup_executives(token, active_only=active_only)
+        items = [PickupExecutiveResponse(**row) for row in rows]
+        return PickupExecutiveListResponse(items=items, total=len(items))
+    except SupabaseError as exc:
+        raise HTTPException(status_code=502, detail=f"Database query failed: {exc}")
+
+
+@router.post("/executives", response_model=PickupExecutiveResponse, status_code=status.HTTP_201_CREATED)
+async def create_pickup_executive(
+    data: PickupExecutiveCreateRequest,
+    token: str = Depends(bearer_token),
+    _admin: dict[str, Any] = Depends(require_admin),
+) -> PickupExecutiveResponse:
+    """Register a user as an active pickup executive."""
+    try:
+        UUID(data.user_id)
+    except ValueError:
+        raise HTTPException(status_code=422, detail="Invalid user_id format. Must be a valid UUID.")
+
+    try:
+        row = await SupabaseClient(get_settings()).create_pickup_executive(token, data.model_dump())
+        return PickupExecutiveResponse(**row)
+    except SupabaseError as exc:
+        raise HTTPException(status_code=502, detail=f"Failed to register pickup executive: {exc}")
+
+
+@router.get("/bookings/{booking_id}/inspections", response_model=list[ParcelInspectionRecordResponse])
+async def get_booking_inspections_admin(
+    booking_id: str,
+    token: str = Depends(bearer_token),
+    _admin: dict[str, Any] = Depends(require_admin),
+) -> list[ParcelInspectionRecordResponse]:
+    """Retrieve parcel inspection audit records for any booking."""
+    try:
+        rows = await SupabaseClient(get_settings()).list_parcel_inspections(token, booking_id)
+        return [ParcelInspectionRecordResponse(**row) for row in rows]
+    except SupabaseError as exc:
+        raise HTTPException(status_code=502, detail=f"Database query failed: {exc}")

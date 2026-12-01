@@ -1,0 +1,185 @@
+"""Live Supabase PostgREST Security Verification Script (Day 5).
+
+Tests real Supabase REST API and PostgreSQL column/RLS/RPC enforcement against the configured live project.
+"""
+
+import asyncio
+import os
+import sys
+import uuid
+import httpx
+
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
+
+from app.core.config import get_settings
+
+
+async def register_or_login(client: httpx.AsyncClient, base_url: str, headers: dict, email: str, password: str, name: str):
+    res = await client.post(
+        f"{base_url}/auth/v1/signup",
+        headers=headers,
+        json={"email": email, "password": password, "data": {"full_name": name}},
+    )
+    if res.status_code in (200, 201) and res.json().get("access_token"):
+        data = res.json()
+        return data["access_token"], data["user"]["id"]
+
+    login_res = await client.post(
+        f"{base_url}/auth/v1/token?grant_type=password",
+        headers=headers,
+        json={"email": email, "password": password},
+    )
+    if login_res.status_code == 200 and login_res.json().get("access_token"):
+        data = login_res.json()
+        return data["access_token"], data["user"]["id"]
+
+    return None, None
+
+
+async def run_live_security_checks():
+    settings = get_settings()
+    base_url = settings.supabase_url.rstrip("/")
+    base_headers = {"apikey": settings.supabase_anon_key, "Content-Type": "application/json"}
+
+    print("=" * 70)
+    print("DAY 5: LIVE SUPABASE POSTGRESQL / REST SECURITY VERIFICATION")
+    print("=" * 70)
+    print(f"Supabase Project: {base_url}")
+
+    async with httpx.AsyncClient(timeout=20) as client:
+        uid_suffix = uuid.uuid4().hex[:6]
+        email_a = f"sec.custA.{uid_suffix}@gmail.com"
+        email_b = f"sec.custB.{uid_suffix}@gmail.com"
+        password = "SecurePassword123!"
+
+        token_a, uid_a = await register_or_login(client, base_url, base_headers, email_a, password, "Security Cust A")
+        token_b, uid_b = await register_or_login(client, base_url, base_headers, email_b, password, "Security Cust B")
+
+        if not token_a or not token_b:
+            print("  [SKIP] Email confirmation is active on this Supabase project; execute SQL scripts in SQL Editor for full role tests.")
+            return
+
+        headers_a = {**base_headers, "Authorization": f"Bearer {token_a}", "Prefer": "return=representation"}
+        headers_b = {**base_headers, "Authorization": f"Bearer {token_b}", "Prefer": "return=representation"}
+
+        # 1. Create booking as Customer A
+        booking_payload = {
+            "tracking_number": f"GCP-SEC-{uid_suffix.upper()}",
+            "customer_id": uid_a,
+            "status": "PENDING_PICKUP",
+            "pickup_name": "Cust A",
+            "pickup_phone": "+919876543210",
+            "pickup_address_line_1": "123 Sec Street",
+            "pickup_city": "Hyderabad",
+            "pickup_state": "Telangana",
+            "pickup_postal_code": "500033",
+            "receiver_name": "Recv A",
+            "receiver_phone": "+919876543211",
+            "receiver_address_line_1": "456 Dest Road",
+            "receiver_city": "Bengaluru",
+            "receiver_state": "Karnataka",
+            "receiver_postal_code": "560038",
+            "parcel_category": "electronics",
+            "length_cm": 30,
+            "width_cm": 20,
+            "height_cm": 15,
+            "estimated_weight_kg": 2.5,
+            "estimated_price": 424.80,
+        }
+        create_res = await client.post(f"{base_url}/rest/v1/bookings", headers=headers_a, json=booking_payload)
+        assert create_res.status_code == 201, f"Booking creation failed: {create_res.text}"
+        booking_id = create_res.json()[0]["id"]
+        print(f"[PASS] 1. Customer A created booking {booking_id}")
+
+        # 2. Customer B cannot read Customer A's booking
+        read_b = await client.get(f"{base_url}/rest/v1/bookings?id=eq.{booking_id}", headers=headers_b)
+        assert read_b.status_code == 200 and read_b.json() == [], f"RLS leak! Customer B saw booking: {read_b.text}"
+        print("[PASS] 2. Customer B isolated from Customer A booking (RLS SELECT empty)")
+
+        # 3. Protected column updates via PostgREST MUST fail with 401/403 (PostgreSQL 42501)
+        protected_attempts = [
+            {"status": "DELIVERED"},
+            {"assigned_driver_id": uid_a},
+            {"actual_weight_kg": 0.5},
+            {"packaging_status": "REPACKAGED"},
+            {"estimated_price": 1.0},
+            {"final_price": 1.0},
+        ]
+        for attempt in protected_attempts:
+            patch_res = await client.patch(
+                f"{base_url}/rest/v1/bookings?id=eq.{booking_id}",
+                headers=headers_a,
+                json=attempt,
+            )
+            assert patch_res.status_code in (401, 403), (
+                f"SECURITY VIOLATION: Customer A updated protected field {attempt} -> {patch_res.status_code} {patch_res.text}"
+            )
+        print("[PASS] 3. Direct REST PATCH on protected fields (status, driver, actual weight, packaging, pricing) rejected")
+
+        # 4. Permitted column update succeeds
+        ok_patch = await client.patch(
+            f"{base_url}/rest/v1/bookings?id=eq.{booking_id}",
+            headers=headers_a,
+            json={"special_instructions": "Verified safe update"},
+        )
+        assert ok_patch.status_code == 200, f"Permitted field update failed: {ok_patch.text}"
+        print("[PASS] 4. Direct REST PATCH on permitted field (special_instructions) succeeded")
+
+        # 5. Customer A cannot invoke privileged RPCs or restricted tables
+        rpc_assign = await client.post(
+            f"{base_url}/rest/v1/rpc/assign_pickup_executive",
+            headers=headers_a,
+            json={"p_booking_id": booking_id, "p_driver_id": uid_a},
+        )
+        assert rpc_assign.status_code in (401, 403, 404), (
+            f"SECURITY VIOLATION: Customer A called assign_pickup_executive -> {rpc_assign.status_code} {rpc_assign.text}"
+        )
+        print("[PASS] 5a. Customer A rejected from assign_pickup_executive RPC")
+
+        rpc_inspect = await client.post(
+            f"{base_url}/rest/v1/rpc/inspect_parcel_and_pickup",
+            headers=headers_a,
+            json={
+                "p_booking_id": booking_id,
+                "p_driver_id": uid_a,
+                "p_actual_weight": 0.5,
+                "p_actual_length": 10,
+                "p_actual_width": 10,
+                "p_actual_height": 10,
+                "p_packaging_status": "ORIGINAL",
+                "p_final_price": 0.01,
+            },
+        )
+        assert rpc_inspect.status_code in (401, 403, 404), (
+            f"SECURITY VIOLATION: Customer A called inspect_parcel_and_pickup -> {rpc_inspect.status_code} {rpc_inspect.text}"
+        )
+        print("[PASS] 5b. Customer A rejected from inspect_parcel_and_pickup RPC")
+
+        rpc_status = await client.post(
+            f"{base_url}/rest/v1/rpc/update_booking_workflow_status",
+            headers=headers_a,
+            json={"p_booking_id": booking_id, "p_driver_id": uid_a, "p_new_status": "DELIVERED"},
+        )
+        assert rpc_status.status_code in (401, 403, 404), (
+            f"SECURITY VIOLATION: Customer A called update_booking_workflow_status -> {rpc_status.status_code} {rpc_status.text}"
+        )
+        print("[PASS] 5c. Customer A rejected from update_booking_workflow_status RPC")
+
+        # 6. Customer A can cancel eligible PENDING_PICKUP booking via RPC
+        rpc_cancel = await client.post(
+            f"{base_url}/rest/v1/rpc/cancel_customer_booking",
+            headers=headers_a,
+            json={"booking_id": booking_id},
+        )
+        assert rpc_cancel.status_code == 200 and rpc_cancel.json()["status"] == "CANCELLED", (
+            f"Eligible cancel RPC failed: {rpc_cancel.status_code} {rpc_cancel.text}"
+        )
+        print("[PASS] 6. Customer A cancelled eligible PENDING_PICKUP booking via cancel_customer_booking RPC")
+
+    print("=" * 70)
+    print("ALL LIVE SUPABASE SECURITY CHECKS PASSED!")
+    print("=" * 70)
+
+
+if __name__ == "__main__":
+    asyncio.run(run_live_security_checks())
