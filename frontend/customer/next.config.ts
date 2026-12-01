@@ -1,7 +1,6 @@
 import type { NextConfig } from "next";
 
 const nextConfig: NextConfig = {
-  /* config options here */
   cacheComponents: true,
   partialPrefetching: true,
   turbopack: {
@@ -16,6 +15,7 @@ const nextConfig: NextConfig = {
     const oneOfRule = config.module?.rules?.find(
       (rule: { oneOf?: unknown[] }) => Array.isArray(rule?.oneOf)
     );
+
     if (oneOfRule && Array.isArray(oneOfRule.oneOf)) {
       for (const rule of oneOfRule.oneOf) {
         if (
@@ -30,6 +30,7 @@ const nextConfig: NextConfig = {
         }
       }
     }
+
     return config;
   },
 };
