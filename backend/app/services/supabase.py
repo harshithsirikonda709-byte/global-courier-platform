@@ -141,6 +141,8 @@ class SupabaseClient:
         packaging_status: str,
         final_price: float,
         special_instructions: str | None = None,
+        packaging_condition: str = "INTACT",
+        inspection_notes: str | None = None,
     ) -> dict[str, Any]:
         result = await self._request(
             "POST",
@@ -155,12 +157,61 @@ class SupabaseClient:
                 "p_packaging_status": packaging_status,
                 "p_final_price": final_price,
                 "p_special_instructions": special_instructions,
+                "p_packaging_condition": packaging_condition,
+                "p_inspection_notes": inspection_notes,
             },
             access_token,
         )
         if not result:
             raise SupabaseError("Failed to record parcel inspection")
         return result if isinstance(result, dict) else result[0]
+
+    # Day 5: Pickup Executive Profiles & Inspection Records
+    async def list_pickup_executives(self, access_token: str, active_only: bool = True) -> list[dict[str, Any]]:
+        path = "/rest/v1/pickup_executives?select=*&order=created_at.desc"
+        if active_only:
+            path += "&is_active=eq.true"
+        rows = await self._request("GET", path, None, access_token)
+        return rows or []
+
+    async def create_pickup_executive(self, access_token: str, record: dict[str, Any]) -> dict[str, Any]:
+        rows = await self._request(
+            "POST",
+            "/rest/v1/pickup_executives",
+            record,
+            access_token,
+            {"Prefer": "return=representation"},
+        )
+        if not rows:
+            raise SupabaseError("Failed to create pickup executive profile")
+        return rows[0] if isinstance(rows, list) else rows
+
+    async def get_executive_profile(self, access_token: str, user_id: str) -> dict[str, Any] | None:
+        rows = await self._request(
+            "GET", f"/rest/v1/pickup_executives?user_id=eq.{user_id}&select=*", None, access_token
+        )
+        return rows[0] if rows else None
+
+    async def update_executive_profile(
+        self, access_token: str, user_id: str, values: dict[str, Any]
+    ) -> dict[str, Any] | None:
+        rows = await self._request(
+            "PATCH",
+            f"/rest/v1/pickup_executives?user_id=eq.{user_id}",
+            values,
+            access_token,
+            {"Prefer": "return=representation"},
+        )
+        return rows[0] if rows else None
+
+    async def list_parcel_inspections(self, access_token: str, booking_id: str) -> list[dict[str, Any]]:
+        rows = await self._request(
+            "GET",
+            f"/rest/v1/parcel_inspections?booking_id=eq.{booking_id}&select=*&order=inspected_at.desc",
+            None,
+            access_token,
+        )
+        return rows or []
 
     async def update_booking_workflow_status(
         self, access_token: str, booking_id: str, driver_id: str, new_status: str

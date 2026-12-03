@@ -1,0 +1,416 @@
+-- Migration 004: Booking Security Hardening, Pickup Executive Profiles & Parcel Inspection Records
+-- Day 5: Idempotent migration safe for both fresh databases and existing Supabase instances
+begin;
+
+-- =========================================================================
+-- 1. Re-enforce Booking Security Hardening (Task 1)
+-- =========================================================================
+alter table public.bookings
+  add column if not exists packaging_condition text check (
+    packaging_condition is null or packaging_condition in ('INTACT', 'MINOR_WEAR', 'DAMAGED', 'UNSAFE')
+  ),
+  add column if not exists inspection_notes text;
+
+-- Ensure customer INSERT cannot inject admin/driver/pricing fields
+drop policy if exists "Customers create their own bookings" on public.bookings;
+create policy "Customers create their own bookings" on public.bookings
+  for insert to authenticated
+  with check (
+    auth.uid() = customer_id
+    and status = 'PENDING_PICKUP'
+    and assigned_driver_id is null
+    and actual_weight_kg is null
+    and actual_length_cm is null
+    and actual_width_cm is null
+    and actual_height_cm is null
+    and packaging_status is null
+    and packaging_condition is null
+    and inspection_notes is null
+    and final_price is null
+  );
+
+-- Ensure customer UPDATE only applies to own editable bookings
+drop policy if exists "Customers update their own bookings" on public.bookings;
+create policy "Customers update their own bookings" on public.bookings
+  for update to authenticated
+  using (auth.uid() = customer_id and status in ('PENDING_PICKUP', 'PICKUP_ASSIGNED'))
+  with check (auth.uid() = customer_id and status in ('PENDING_PICKUP', 'PICKUP_ASSIGNED'));
+
+-- Re-apply strict column-level grants on public.bookings
+revoke all on public.bookings from public, anon, authenticated;
+grant select, insert on public.bookings to authenticated;
+grant update (
+  pickup_name,
+  pickup_phone,
+  pickup_address_line_1,
+  pickup_address_line_2,
+  pickup_city,
+  pickup_state,
+  pickup_postal_code,
+  pickup_country,
+  pickup_date,
+  pickup_time_slot,
+  receiver_name,
+  receiver_phone,
+  receiver_email,
+  receiver_address_line_1,
+  receiver_address_line_2,
+  receiver_city,
+  receiver_state,
+  receiver_postal_code,
+  receiver_country,
+  parcel_description,
+  special_instructions
+) on public.bookings to authenticated;
+grant all on public.bookings to service_role;
+
+-- =========================================================================
+-- 2. Pickup Executive Profiles Table (Task 3)
+-- =========================================================================
+create table if not exists public.pickup_executives (
+  user_id uuid primary key references auth.users(id) on delete cascade,
+  employee_code text not null unique,
+  full_name text not null,
+  phone text not null,
+  vehicle_type text not null default 'BIKE' check (vehicle_type in ('BIKE', 'SCOOTER', 'VAN', 'TRUCK')),
+  vehicle_number text,
+  service_city text not null,
+  service_state text not null,
+  is_active boolean not null default true,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+
+create index if not exists idx_pickup_executives_city_active
+  on public.pickup_executives(service_city, is_active);
+
+alter table public.pickup_executives enable row level security;
+
+drop trigger if exists set_pickup_executive_updated_at on public.pickup_executives;
+create trigger set_pickup_executive_updated_at
+  before update on public.pickup_executives
+  for each row
+  execute function public.handle_booking_updated_at();
+
+-- RLS Policies for pickup_executives
+drop policy if exists "Pickup executives read own profile" on public.pickup_executives;
+drop policy if exists "Admins view all pickup executives" on public.pickup_executives;
+drop policy if exists "Pickup executives update own contact and vehicle" on public.pickup_executives;
+drop policy if exists "Admins manage pickup executives" on public.pickup_executives;
+
+create policy "Pickup executives read own profile" on public.pickup_executives
+  for select to authenticated
+  using (auth.uid() = user_id);
+
+create policy "Admins view all pickup executives" on public.pickup_executives
+  for select to authenticated
+  using (coalesce(auth.jwt() -> 'app_metadata' ->> 'role', '') = 'admin');
+
+create policy "Pickup executives update own contact and vehicle" on public.pickup_executives
+  for update to authenticated
+  using (auth.uid() = user_id and is_active = true)
+  with check (auth.uid() = user_id and is_active = true);
+
+create policy "Admins manage pickup executives" on public.pickup_executives
+  for all to authenticated
+  using (coalesce(auth.jwt() -> 'app_metadata' ->> 'role', '') = 'admin')
+  with check (coalesce(auth.jwt() -> 'app_metadata' ->> 'role', '') = 'admin');
+
+revoke all on public.pickup_executives from public, anon, authenticated;
+grant select on public.pickup_executives to authenticated;
+grant update (phone, vehicle_type, vehicle_number) on public.pickup_executives to authenticated;
+grant all on public.pickup_executives to service_role;
+
+-- =========================================================================
+-- 3. Parcel Inspection Records Table (Task 3 & Task 4)
+-- =========================================================================
+create table if not exists public.parcel_inspections (
+  id uuid primary key default gen_random_uuid(),
+  booking_id uuid not null references public.bookings(id) on delete cascade,
+  inspector_id uuid not null references auth.users(id) on delete restrict,
+  actual_weight_kg numeric(8, 2) not null check (actual_weight_kg > 0),
+  actual_length_cm numeric(8, 2) not null check (actual_length_cm > 0),
+  actual_width_cm numeric(8, 2) not null check (actual_width_cm > 0),
+  actual_height_cm numeric(8, 2) not null check (actual_height_cm > 0),
+  packaging_condition text not null check (packaging_condition in ('INTACT', 'MINOR_WEAR', 'DAMAGED', 'UNSAFE')),
+  packaging_status text not null check (packaging_status in ('ORIGINAL', 'REPACKAGED', 'CUSTOM_CRATING', 'DAMAGED')),
+  inspection_notes text,
+  calculated_final_price numeric(10, 2) not null check (calculated_final_price >= 0),
+  inspected_at timestamptz not null default now(),
+  created_at timestamptz not null default now()
+);
+
+create index if not exists idx_parcel_inspections_booking_id on public.parcel_inspections(booking_id);
+create index if not exists idx_parcel_inspections_inspector_id on public.parcel_inspections(inspector_id);
+
+alter table public.parcel_inspections enable row level security;
+
+drop policy if exists "Customers read inspections of own bookings" on public.parcel_inspections;
+drop policy if exists "Executives read inspections of assigned bookings" on public.parcel_inspections;
+drop policy if exists "Admins read all parcel inspections" on public.parcel_inspections;
+
+create policy "Customers read inspections of own bookings" on public.parcel_inspections
+  for select to authenticated
+  using (
+    exists (
+      select 1 from public.bookings b
+      where b.id = booking_id and b.customer_id = auth.uid()
+    )
+  );
+
+create policy "Executives read inspections of assigned bookings" on public.parcel_inspections
+  for select to authenticated
+  using (
+    inspector_id = auth.uid()
+    or exists (
+      select 1 from public.bookings b
+      where b.id = booking_id and b.assigned_driver_id = auth.uid()
+    )
+  );
+
+create policy "Admins read all parcel inspections" on public.parcel_inspections
+  for select to authenticated
+  using (coalesce(auth.jwt() -> 'app_metadata' ->> 'role', '') = 'admin');
+
+-- Customers cannot insert/update/delete inspection records directly
+revoke all on public.parcel_inspections from public, anon, authenticated;
+grant select on public.parcel_inspections to authenticated;
+grant all on public.parcel_inspections to service_role;
+
+-- =========================================================================
+-- 4. Hardened Authorization & Inspection RPCs
+-- =========================================================================
+create or replace function public.is_authorized_executive(p_uid uuid)
+returns boolean
+language sql
+stable
+security definer
+set search_path = ''
+as $$
+  select exists (
+    select 1 from public.pickup_executives
+    where user_id = p_uid and is_active = true
+  ) or coalesce(auth.jwt() -> 'app_metadata' ->> 'role', '') in ('driver', 'pickup_executive');
+$$;
+
+revoke all on function public.is_authorized_executive(uuid) from public, anon;
+grant execute on function public.is_authorized_executive(uuid) to authenticated, service_role;
+
+-- Restrict booking select policy for drivers so only active executives or assigned role view assigned rows
+drop policy if exists "Drivers view assigned bookings" on public.bookings;
+create policy "Drivers view assigned bookings" on public.bookings
+  for select to authenticated
+  using (auth.uid() = assigned_driver_id and public.is_authorized_executive(auth.uid()));
+
+drop policy if exists "Admins view all bookings" on public.bookings;
+create policy "Admins view all bookings" on public.bookings
+  for select to authenticated
+  using (coalesce(auth.jwt() -> 'app_metadata' ->> 'role', '') = 'admin');
+
+-- Hardened assign_pickup_executive: verifies caller is admin/service_role AND executive is active if registered
+create or replace function public.assign_pickup_executive(
+  p_booking_id uuid,
+  p_driver_id uuid
+)
+returns public.bookings
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  v_booking public.bookings;
+  v_app_role text := coalesce(auth.jwt() -> 'app_metadata' ->> 'role', '');
+begin
+  if current_user not in ('postgres', 'service_role') and v_app_role <> 'admin' then
+    raise exception 'Forbidden: Administrator authorization required to assign pickup executives'
+      using errcode = '42501';
+  end if;
+
+  if not exists (
+    select 1 from public.pickup_executives
+    where user_id = p_driver_id and is_active = true
+  ) then
+    raise exception 'Target user is not an active pickup executive';
+  end if;
+
+  update public.bookings
+  set assigned_driver_id = p_driver_id,
+      status = 'PICKUP_ASSIGNED',
+      updated_at = now()
+  where id = p_booking_id
+    and status in ('PENDING_PICKUP', 'PICKUP_ASSIGNED')
+  returning * into v_booking;
+
+  if not found then
+    raise exception 'Booking not found or cannot be assigned in its current status';
+  end if;
+
+  return v_booking;
+end;
+$$;
+
+-- Hardened inspect_parcel_and_pickup: supports packaging_condition + inspection_notes and writes audit row
+create or replace function public.inspect_parcel_and_pickup(
+  p_booking_id uuid,
+  p_driver_id uuid,
+  p_actual_weight numeric,
+  p_actual_length numeric,
+  p_actual_width numeric,
+  p_actual_height numeric,
+  p_packaging_status text,
+  p_final_price numeric,
+  p_special_instructions text default null,
+  p_packaging_condition text default 'INTACT',
+  p_inspection_notes text default null
+)
+returns public.bookings
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  v_booking public.bookings;
+  v_app_role text := coalesce(auth.jwt() -> 'app_metadata' ->> 'role', '');
+  v_is_privileged boolean := (current_user in ('postgres', 'service_role') or v_app_role = 'admin');
+  v_is_driver boolean := public.is_authorized_executive(auth.uid());
+begin
+  if not v_is_privileged and not v_is_driver then
+    raise exception 'Forbidden: Authorized pickup executive or administrator required'
+      using errcode = '42501';
+  end if;
+
+  if p_packaging_status not in ('ORIGINAL', 'REPACKAGED', 'CUSTOM_CRATING', 'DAMAGED') then
+    raise exception 'Invalid packaging status: %', p_packaging_status;
+  end if;
+
+  if p_packaging_condition not in ('INTACT', 'MINOR_WEAR', 'DAMAGED', 'UNSAFE') then
+    raise exception 'Invalid packaging condition: %', p_packaging_condition;
+  end if;
+
+  if p_actual_weight <= 0 or p_actual_length <= 0 or p_actual_width <= 0 or p_actual_height <= 0 then
+    raise exception 'Actual weight and dimensions must be greater than zero';
+  end if;
+
+  if p_final_price < 0 then
+    raise exception 'Final price cannot be negative';
+  end if;
+
+  update public.bookings
+  set actual_weight_kg = p_actual_weight,
+      actual_length_cm = p_actual_length,
+      actual_width_cm = p_actual_width,
+      actual_height_cm = p_actual_height,
+      packaging_status = p_packaging_status,
+      packaging_condition = p_packaging_condition,
+      inspection_notes = p_inspection_notes,
+      final_price = p_final_price,
+      special_instructions = coalesce(p_special_instructions, special_instructions),
+      status = 'PICKED_UP',
+      updated_at = now()
+  where id = p_booking_id
+    and (
+      (v_is_privileged and assigned_driver_id = p_driver_id)
+      or (not v_is_privileged and assigned_driver_id = auth.uid() and p_driver_id = auth.uid())
+    )
+    and status = 'PICKUP_ASSIGNED'
+  returning * into v_booking;
+
+  if not found then
+    raise exception 'Booking not found, not assigned to driver, or not in PICKUP_ASSIGNED status';
+  end if;
+
+  insert into public.parcel_inspections (
+    booking_id,
+    inspector_id,
+    actual_weight_kg,
+    actual_length_cm,
+    actual_width_cm,
+    actual_height_cm,
+    packaging_condition,
+    packaging_status,
+    inspection_notes,
+    calculated_final_price
+  ) values (
+    v_booking.id,
+    coalesce(auth.uid(), p_driver_id),
+    p_actual_weight,
+    p_actual_length,
+    p_actual_width,
+    p_actual_height,
+    p_packaging_condition,
+    p_packaging_status,
+    p_inspection_notes,
+    p_final_price
+  );
+
+  return v_booking;
+end;
+$$;
+
+-- Drop old 9-arg signature of inspect_parcel_and_pickup so PostgREST has no overloaded ambiguity
+drop function if exists public.inspect_parcel_and_pickup(uuid, uuid, numeric, numeric, numeric, numeric, text, numeric, text);
+
+-- Hardened update_booking_workflow_status
+create or replace function public.update_booking_workflow_status(
+  p_booking_id uuid,
+  p_driver_id uuid,
+  p_new_status text
+)
+returns public.bookings
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  v_booking public.bookings;
+  v_current_status text;
+  v_app_role text := coalesce(auth.jwt() -> 'app_metadata' ->> 'role', '');
+  v_is_privileged boolean := (current_user in ('postgres', 'service_role') or v_app_role = 'admin');
+  v_is_driver boolean := public.is_authorized_executive(auth.uid());
+begin
+  if not v_is_privileged and not v_is_driver then
+    raise exception 'Forbidden: Authorized pickup executive or administrator required'
+      using errcode = '42501';
+  end if;
+
+  select status into v_current_status
+  from public.bookings
+  where id = p_booking_id
+    and (
+      (v_is_privileged and assigned_driver_id = p_driver_id)
+      or (not v_is_privileged and assigned_driver_id = auth.uid() and p_driver_id = auth.uid())
+    );
+
+  if not found then
+    raise exception 'Booking not found or not assigned to this driver';
+  end if;
+
+  if v_current_status = 'PICKED_UP' and p_new_status not in ('IN_TRANSIT', 'CANCELLED') then
+    raise exception 'Cannot transition from PICKED_UP to %', p_new_status;
+  elsif v_current_status = 'IN_TRANSIT' and p_new_status not in ('OUT_FOR_DELIVERY', 'CANCELLED') then
+    raise exception 'Cannot transition from IN_TRANSIT to %', p_new_status;
+  elsif v_current_status = 'OUT_FOR_DELIVERY' and p_new_status not in ('DELIVERED', 'CANCELLED') then
+    raise exception 'Cannot transition from OUT_FOR_DELIVERY to %', p_new_status;
+  elsif v_current_status in ('PENDING_PICKUP', 'PICKUP_ASSIGNED', 'DELIVERED', 'CANCELLED') then
+    raise exception 'Cannot transition booking from status % via workflow updater', v_current_status;
+  end if;
+
+  update public.bookings
+  set status = p_new_status,
+      updated_at = now()
+  where id = p_booking_id
+  returning * into v_booking;
+
+  return v_booking;
+end;
+$$;
+
+revoke all on function public.assign_pickup_executive(uuid, uuid) from public, anon;
+revoke all on function public.inspect_parcel_and_pickup(uuid, uuid, numeric, numeric, numeric, numeric, text, numeric, text, text, text) from public, anon;
+revoke all on function public.update_booking_workflow_status(uuid, uuid, text) from public, anon;
+
+grant execute on function public.assign_pickup_executive(uuid, uuid) to authenticated, service_role;
+grant execute on function public.inspect_parcel_and_pickup(uuid, uuid, numeric, numeric, numeric, numeric, text, numeric, text, text, text) to authenticated, service_role;
+grant execute on function public.update_booking_workflow_status(uuid, uuid, text) to authenticated, service_role;
+
+commit;
