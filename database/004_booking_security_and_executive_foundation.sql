@@ -161,10 +161,16 @@ create policy "Customers read inspections of own bookings" on public.parcel_insp
 create policy "Executives read inspections of assigned bookings" on public.parcel_inspections
   for select to authenticated
   using (
-    inspector_id = auth.uid()
-    or exists (
-      select 1 from public.bookings b
-      where b.id = booking_id and b.assigned_driver_id = auth.uid()
+    exists (
+      select 1 from public.pickup_executives pe
+      where pe.user_id = auth.uid() and pe.is_active = true
+    )
+    and (
+      inspector_id = auth.uid()
+      or exists (
+        select 1 from public.bookings b
+        where b.id = booking_id and b.assigned_driver_id = auth.uid()
+      )
     )
   );
 
@@ -178,9 +184,11 @@ grant select on public.parcel_inspections to authenticated;
 grant all on public.parcel_inspections to service_role;
 
 -- =========================================================================
--- 4. Hardened Authorization & Inspection RPCs
+-- 4. Hardened Authorization & Executive / Inspection RPCs
 -- =========================================================================
-create or replace function public.is_authorized_executive(p_uid uuid)
+-- Parameterless executive check uses auth.uid() directly (prevents UUID probing
+-- and strictly blocks deactivated executives even with stale JWT claims).
+create or replace function public.is_authorized_executive()
 returns boolean
 language sql
 stable
@@ -189,23 +197,75 @@ set search_path = ''
 as $$
   select exists (
     select 1 from public.pickup_executives
-    where user_id = p_uid and is_active = true
-  ) or coalesce(auth.jwt() -> 'app_metadata' ->> 'role', '') in ('driver', 'pickup_executive');
+    where user_id = auth.uid() and is_active = true
+  );
 $$;
 
-revoke all on function public.is_authorized_executive(uuid) from public, anon;
-grant execute on function public.is_authorized_executive(uuid) to authenticated, service_role;
+revoke all on function public.is_authorized_executive() from public, anon;
+grant execute on function public.is_authorized_executive() to authenticated, service_role;
 
--- Restrict booking select policy for drivers so only active executives or assigned role view assigned rows
+-- Restrict booking select policy for drivers so only active executives view assigned rows
 drop policy if exists "Drivers view assigned bookings" on public.bookings;
 create policy "Drivers view assigned bookings" on public.bookings
   for select to authenticated
-  using (auth.uid() = assigned_driver_id and public.is_authorized_executive(auth.uid()));
+  using (auth.uid() = assigned_driver_id and public.is_authorized_executive());
 
 drop policy if exists "Admins view all bookings" on public.bookings;
 create policy "Admins view all bookings" on public.bookings
   for select to authenticated
   using (coalesce(auth.jwt() -> 'app_metadata' ->> 'role', '') = 'admin');
+
+drop function if exists public.is_authorized_executive(uuid);
+
+-- RPC: Admin registers or reactivates a pickup executive profile
+create or replace function public.register_pickup_executive(
+  p_user_id uuid,
+  p_employee_code text,
+  p_full_name text,
+  p_phone text,
+  p_vehicle_type text default 'BIKE',
+  p_vehicle_number text default null,
+  p_service_city text default '',
+  p_service_state text default ''
+)
+returns public.pickup_executives
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  v_exec public.pickup_executives;
+  v_app_role text := coalesce(auth.jwt() -> 'app_metadata' ->> 'role', '');
+begin
+  if current_user not in ('postgres', 'service_role') and v_app_role <> 'admin' then
+    raise exception 'Forbidden: Administrator authorization required to register pickup executives'
+      using errcode = '42501';
+  end if;
+
+  if p_vehicle_type not in ('BIKE', 'SCOOTER', 'VAN', 'TRUCK') then
+    raise exception 'Invalid vehicle type: %', p_vehicle_type;
+  end if;
+
+  insert into public.pickup_executives (
+    user_id, employee_code, full_name, phone, vehicle_type, vehicle_number, service_city, service_state, is_active
+  ) values (
+    p_user_id, p_employee_code, p_full_name, p_phone, p_vehicle_type, p_vehicle_number, p_service_city, p_service_state, true
+  )
+  on conflict (user_id) do update
+  set employee_code = excluded.employee_code,
+      full_name = excluded.full_name,
+      phone = excluded.phone,
+      vehicle_type = excluded.vehicle_type,
+      vehicle_number = excluded.vehicle_number,
+      service_city = excluded.service_city,
+      service_state = excluded.service_state,
+      is_active = true,
+      updated_at = now()
+  returning * into v_exec;
+
+  return v_exec;
+end;
+$$;
 
 -- Hardened assign_pickup_executive: verifies caller is admin/service_role AND executive is active if registered
 create or replace function public.assign_pickup_executive(
@@ -272,7 +332,7 @@ declare
   v_booking public.bookings;
   v_app_role text := coalesce(auth.jwt() -> 'app_metadata' ->> 'role', '');
   v_is_privileged boolean := (current_user in ('postgres', 'service_role') or v_app_role = 'admin');
-  v_is_driver boolean := public.is_authorized_executive(auth.uid());
+  v_is_driver boolean := public.is_authorized_executive();
 begin
   if not v_is_privileged and not v_is_driver then
     raise exception 'Forbidden: Authorized pickup executive or administrator required'
@@ -366,10 +426,20 @@ declare
   v_current_status text;
   v_app_role text := coalesce(auth.jwt() -> 'app_metadata' ->> 'role', '');
   v_is_privileged boolean := (current_user in ('postgres', 'service_role') or v_app_role = 'admin');
-  v_is_driver boolean := public.is_authorized_executive(auth.uid());
+  v_is_driver boolean := public.is_authorized_executive();
 begin
   if not v_is_privileged and not v_is_driver then
     raise exception 'Forbidden: Authorized pickup executive or administrator required'
+      using errcode = '42501';
+  end if;
+
+  if p_new_status not in ('PENDING_PICKUP', 'PICKUP_ASSIGNED', 'PICKED_UP', 'IN_TRANSIT', 'OUT_FOR_DELIVERY', 'DELIVERED', 'CANCELLED') then
+    raise exception 'Invalid target booking status: %', p_new_status;
+  end if;
+
+  -- Only administrators / service_role can cancel post-pickup shipments
+  if p_new_status = 'CANCELLED' and not v_is_privileged then
+    raise exception 'Forbidden: Only administrators can cancel post-pickup shipments'
       using errcode = '42501';
   end if;
 
@@ -377,7 +447,7 @@ begin
   from public.bookings
   where id = p_booking_id
     and (
-      (v_is_privileged and assigned_driver_id = p_driver_id)
+      (v_is_privileged and (assigned_driver_id = p_driver_id or assigned_driver_id is not null))
       or (not v_is_privileged and assigned_driver_id = auth.uid() and p_driver_id = auth.uid())
     );
 
@@ -391,7 +461,9 @@ begin
     raise exception 'Cannot transition from IN_TRANSIT to %', p_new_status;
   elsif v_current_status = 'OUT_FOR_DELIVERY' and p_new_status not in ('DELIVERED', 'CANCELLED') then
     raise exception 'Cannot transition from OUT_FOR_DELIVERY to %', p_new_status;
-  elsif v_current_status in ('PENDING_PICKUP', 'PICKUP_ASSIGNED', 'DELIVERED', 'CANCELLED') then
+  elsif v_current_status = 'PICKUP_ASSIGNED' and not (v_is_privileged and p_new_status = 'CANCELLED') then
+    raise exception 'Cannot transition from PICKUP_ASSIGNED to % via workflow updater', p_new_status;
+  elsif v_current_status in ('PENDING_PICKUP', 'DELIVERED', 'CANCELLED') then
     raise exception 'Cannot transition booking from status % via workflow updater', v_current_status;
   end if;
 
@@ -405,10 +477,12 @@ begin
 end;
 $$;
 
+revoke all on function public.register_pickup_executive(uuid, text, text, text, text, text, text, text) from public, anon;
 revoke all on function public.assign_pickup_executive(uuid, uuid) from public, anon;
 revoke all on function public.inspect_parcel_and_pickup(uuid, uuid, numeric, numeric, numeric, numeric, text, numeric, text, text, text) from public, anon;
 revoke all on function public.update_booking_workflow_status(uuid, uuid, text) from public, anon;
 
+grant execute on function public.register_pickup_executive(uuid, text, text, text, text, text, text, text) to authenticated, service_role;
 grant execute on function public.assign_pickup_executive(uuid, uuid) to authenticated, service_role;
 grant execute on function public.inspect_parcel_and_pickup(uuid, uuid, numeric, numeric, numeric, numeric, text, numeric, text, text, text) to authenticated, service_role;
 grant execute on function public.update_booking_workflow_status(uuid, uuid, text) to authenticated, service_role;

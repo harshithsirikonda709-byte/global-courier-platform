@@ -37,9 +37,9 @@
 | Test Artifact | Coverage |
 |---|---|
 | `database/test_bookings_rls.sql` | Cross-customer isolation (`SELECT`/`UPDATE`/cancel RPC), `42501` column-level `UPDATE` rejection across all protected fields, spoofed `INSERT` rejection, rejection of customer calls to `assign_pickup_executive` / `inspect_parcel_and_pickup` / `update_booking_workflow_status` / `pickup_executives`, eligible vs. ineligible cancellation checks. |
-| `database/test_pickup_processing_rls.sql` | Rejects customer (`user_metadata` spoof) from assigning drivers, validates `app_metadata.role = 'admin'` assignment to active executive, enforces executive RLS isolation, records `parcel_inspections` audit row, validates workflow state transitions. |
-| `backend/tests/test_pickup_processing.py` | 14 unit/integration tests including `test_role_spoofing_via_header_rejected` and `test_role_spoofing_via_user_metadata_rejected`. |
-| `backend/scripts/verify_day5_security_live.py` | Live Supabase PostgREST verification hitting `auth/v1` + `rest/v1/bookings` + `rest/v1/rpc/...`. |
+| `database/test_pickup_processing_rls.sql` | Rejects customer (`user_metadata` spoof) from assigning drivers, validates `app_metadata.role = 'admin'` assignment to active executive, enforces executive RLS isolation, verifies deactivated executive denial, blocks executive post-pickup cancellation & state skipping, records `parcel_inspections` audit row, validates workflow state transitions. |
+| `backend/tests/test_pickup_processing.py` | 17 unit/integration tests including `test_role_spoofing_via_header_rejected`, `test_role_spoofing_via_user_metadata_rejected`, `test_driver_cannot_cancel_post_pickup_booking`, `test_admin_can_cancel_in_transit_booking`, and executive profile tests. |
+| `backend/scripts/verify_day5_security_live.py` | Live Supabase PostgREST verification hitting `auth/v1` + `rest/v1/bookings` + `rest/v1/pickup_executives` + `rest/v1/rpc/...`. |
 
 ---
 
@@ -50,18 +50,18 @@
 - `employee_code` (`text`, unique)
 - `full_name`, `phone`, `vehicle_type` (`BIKE | SCOOTER | VAN | TRUCK`), `vehicle_number`
 - `service_city`, `service_state`, `is_active` (`boolean`)
-- **RLS:** Executives can read their own profile and update only `(phone, vehicle_type, vehicle_number)` when `is_active = true`. Only admins (`app_metadata.role = 'admin'`) and `service_role` can create/activate/deactivate executives.
+- **RLS & Authorization:** Executives can read their own profile and update only `(phone, vehicle_type, vehicle_number)` when `is_active = true`. Registration uses `public.register_pickup_executive` (`SECURITY DEFINER`), restricted strictly to admins (`app_metadata.role = 'admin'`) and `service_role`. Parameterless `public.is_authorized_executive()` verifies `auth.uid()` is active (`is_active = true`), immediately blocking deactivated executives even if JWT claims are cached.
 
 ### Implemented Endpoints
 | Method | Endpoint | Authorization | Purpose |
 |---|---|---|---|
 | `GET` | `/api/v1/admin/executives` | Admin (`app_metadata.role = admin`) | List active/all pickup executives |
-| `POST` | `/api/v1/admin/executives` | Admin | Register a new pickup executive |
+| `POST` | `/api/v1/admin/executives` | Admin | Register a new pickup executive via `register_pickup_executive` RPC |
 | `POST` | `/api/v1/admin/bookings/{id}/assign` | Admin | Assign an active executive (`PENDING_PICKUP` $\rightarrow$ `PICKUP_ASSIGNED`) |
 | `GET` | `/api/v1/driver/profile` | Executive / Admin | Get own pickup executive profile |
 | `PUT` | `/api/v1/driver/profile` | Executive / Admin | Update own phone and vehicle info |
 | `GET` | `/api/v1/driver/bookings` | Executive / Admin | Retrieve bookings assigned to caller |
-| `PATCH` | `/api/v1/driver/bookings/{id}/status` | Executive (assigned) / Admin | Advance status (`PICKED_UP` $\rightarrow$ `IN_TRANSIT` $\rightarrow$ `OUT_FOR_DELIVERY` $\rightarrow$ `DELIVERED`) |
+| `PATCH` | `/api/v1/driver/bookings/{id}/status` | Executive (assigned) / Admin | Executives advance forward (`PICKED_UP` $\rightarrow$ `IN_TRANSIT` $\rightarrow$ `OUT_FOR_DELIVERY` $\rightarrow$ `DELIVERED`); only Admin can cancel post-pickup shipments |
 
 ---
 

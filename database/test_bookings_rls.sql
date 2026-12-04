@@ -222,8 +222,62 @@ begin
   if not v_denied then
     raise exception 'SECURITY VIOLATION: Customer inserted into pickup_executives';
   end if;
+
+  -- 4e. Customer cannot register themselves as executive via register_pickup_executive RPC
+  v_denied := false;
+  begin
+    perform public.register_pickup_executive(
+      'a0ca0187-87ef-44a6-9761-546340000001',
+      'EMP-HACK', 'Hack Driver', '+919999999999', 'BIKE', 'TS09XX0000', 'Hyderabad', 'Telangana'
+    );
+  exception when insufficient_privilege then
+    v_denied := true;
+  end;
+  if not v_denied then
+    raise exception 'SECURITY VIOLATION: Customer registered as pickup executive via RPC';
+  end if;
 end;
 $$;
+
+-- =========================================================================
+-- TEST 4f: Deactivated executive CANNOT access or inspect assigned bookings
+-- =========================================================================
+reset role;
+update public.pickup_executives
+set is_active = false
+where user_id = 'a0ca0187-87ef-44a6-9761-546340000003';
+
+set local role authenticated;
+select set_config('request.jwt.claim.sub', 'a0ca0187-87ef-44a6-9761-546340000003', true);
+select set_config('request.jwt.claims', '{"sub":"a0ca0187-87ef-44a6-9761-546340000003","role":"authenticated","app_metadata":{"role":"driver"}}', true);
+
+do $$
+declare
+  v_denied boolean := false;
+begin
+  if exists (select from public.bookings where id = 'b0ca0187-87ef-44a6-9761-546340000002') then
+    raise exception 'SECURITY VIOLATION: Deactivated executive can view assigned booking';
+  end if;
+
+  begin
+    perform public.inspect_parcel_and_pickup(
+      'b0ca0187-87ef-44a6-9761-546340000002',
+      'a0ca0187-87ef-44a6-9761-546340000003',
+      2.0, 20.0, 15.0, 10.0, 'ORIGINAL', 250.00
+    );
+  exception when insufficient_privilege then
+    v_denied := true;
+  end;
+
+  if not v_denied then
+    raise exception 'SECURITY VIOLATION: Deactivated executive inspected booking';
+  end if;
+end;
+$$;
+
+-- Switch back to Customer 1 for cancellation checks
+select set_config('request.jwt.claim.sub', 'a0ca0187-87ef-44a6-9761-546340000001', true);
+select set_config('request.jwt.claims', '{"sub":"a0ca0187-87ef-44a6-9761-546340000001","role":"authenticated"}', true);
 
 -- =========================================================================
 -- TEST 5: Customers can cancel ONLY eligible bookings (PENDING_PICKUP)

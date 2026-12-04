@@ -165,6 +165,45 @@ async def run_live_security_checks():
         )
         print("[PASS] 5c. Customer A rejected from update_booking_workflow_status RPC")
 
+        rpc_reg_exec = await client.post(
+            f"{base_url}/rest/v1/rpc/register_pickup_executive",
+            headers=headers_a,
+            json={
+                "p_user_id": uid_a,
+                "p_employee_code": "EMP-HACK",
+                "p_full_name": "Hack",
+                "p_phone": "+919999999999",
+            },
+        )
+        assert rpc_reg_exec.status_code in (401, 403, 404), (
+            f"SECURITY VIOLATION: Customer A called register_pickup_executive -> {rpc_reg_exec.status_code} {rpc_reg_exec.text}"
+        )
+        print("[PASS] 5d. Customer A rejected from register_pickup_executive RPC")
+
+        exec_insert = await client.post(
+            f"{base_url}/rest/v1/pickup_executives",
+            headers=headers_a,
+            json={
+                "user_id": uid_a,
+                "employee_code": "EMP-HACK",
+                "full_name": "Hack",
+                "phone": "+919999999999",
+                "service_city": "Hyderabad",
+                "service_state": "Telangana",
+            },
+        )
+        assert exec_insert.status_code in (401, 403, 404), (
+            f"SECURITY VIOLATION: Customer A inserted into pickup_executives -> {exec_insert.status_code} {exec_insert.text}"
+        )
+        print("[PASS] 5e. Customer A rejected from direct pickup_executives INSERT")
+
+        spoof_booking = {**booking_payload, "tracking_number": f"GCP-SPOOF-{uid_suffix.upper()}", "status": "DELIVERED", "assigned_driver_id": uid_a}
+        spoof_res = await client.post(f"{base_url}/rest/v1/bookings", headers=headers_a, json=spoof_booking)
+        assert spoof_res.status_code in (401, 403), (
+            f"SECURITY VIOLATION: Customer A inserted spoofed DELIVERED booking -> {spoof_res.status_code} {spoof_res.text}"
+        )
+        print("[PASS] 5f. Customer A rejected from inserting spoofed DELIVERED/assigned booking")
+
         # 6. Customer A can cancel eligible PENDING_PICKUP booking via RPC
         rpc_cancel = await client.post(
             f"{base_url}/rest/v1/rpc/cancel_customer_booking",

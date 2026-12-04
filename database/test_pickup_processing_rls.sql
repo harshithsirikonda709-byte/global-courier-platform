@@ -161,19 +161,63 @@ end;
 $$;
 
 -- =========================================================================
--- TEST 6: Driver transitions status along delivery workflow
+-- TEST 6: Executive profile column security & workflow state transition rules
 -- =========================================================================
 do $$
 declare
   v_booking public.bookings;
+  v_caught boolean := false;
 begin
+  -- 6a. Executive cannot self-modify protected executive fields (is_active, employee_code)
+  begin
+    update public.pickup_executives
+    set is_active = false
+    where user_id = 'd0ca0187-87ef-44a6-9761-546340000002';
+  exception when insufficient_privilege then
+    v_caught := true;
+  end;
+  if not v_caught then
+    raise exception 'TEST 6a FAILED: Executive updated protected is_active field directly';
+  end if;
+
+  -- 6b. Executive CANNOT cancel a PICKED_UP booking (only admin can cancel post-pickup)
+  v_caught := false;
+  begin
+    perform public.update_booking_workflow_status(
+      'e0ca0187-87ef-44a6-9761-546340000001',
+      'd0ca0187-87ef-44a6-9761-546340000002',
+      'CANCELLED'
+    );
+  exception when insufficient_privilege then
+    v_caught := true;
+  end;
+  if not v_caught then
+    raise exception 'TEST 6b FAILED: Executive cancelled post-pickup booking';
+  end if;
+
+  -- 6c. Executive CANNOT skip from PICKED_UP directly to DELIVERED
+  v_caught := false;
+  begin
+    perform public.update_booking_workflow_status(
+      'e0ca0187-87ef-44a6-9761-546340000001',
+      'd0ca0187-87ef-44a6-9761-546340000002',
+      'DELIVERED'
+    );
+  exception when others then
+    v_caught := true;
+  end;
+  if not v_caught then
+    raise exception 'TEST 6c FAILED: Executive skipped delivery states PICKED_UP -> DELIVERED';
+  end if;
+
+  -- 6d. Valid linear transitions: PICKED_UP -> IN_TRANSIT -> OUT_FOR_DELIVERY -> DELIVERED
   v_booking := public.update_booking_workflow_status(
     'e0ca0187-87ef-44a6-9761-546340000001',
     'd0ca0187-87ef-44a6-9761-546340000002',
     'IN_TRANSIT'
   );
   if v_booking.status != 'IN_TRANSIT' then
-    raise exception 'TEST 6a FAILED: Could not transition to IN_TRANSIT';
+    raise exception 'TEST 6d FAILED: Could not transition to IN_TRANSIT';
   end if;
 
   v_booking := public.update_booking_workflow_status(
@@ -182,7 +226,7 @@ begin
     'OUT_FOR_DELIVERY'
   );
   if v_booking.status != 'OUT_FOR_DELIVERY' then
-    raise exception 'TEST 6b FAILED: Could not transition to OUT_FOR_DELIVERY';
+    raise exception 'TEST 6e FAILED: Could not transition to OUT_FOR_DELIVERY';
   end if;
 
   v_booking := public.update_booking_workflow_status(
@@ -191,7 +235,22 @@ begin
     'DELIVERED'
   );
   if v_booking.status != 'DELIVERED' then
-    raise exception 'TEST 6c FAILED: Could not transition to DELIVERED';
+    raise exception 'TEST 6f FAILED: Could not transition to DELIVERED';
+  end if;
+
+  -- 6g. Terminal DELIVERED status cannot be mutated again
+  v_caught := false;
+  begin
+    perform public.update_booking_workflow_status(
+      'e0ca0187-87ef-44a6-9761-546340000001',
+      'd0ca0187-87ef-44a6-9761-546340000002',
+      'IN_TRANSIT'
+    );
+  exception when others then
+    v_caught := true;
+  end;
+  if not v_caught then
+    raise exception 'TEST 6g FAILED: Mutated terminal DELIVERED booking status';
   end if;
 end;
 $$;

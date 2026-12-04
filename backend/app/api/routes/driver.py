@@ -2,7 +2,7 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 
-from app.api.deps import bearer_token, current_user_id, require_driver
+from app.api.deps import bearer_token, current_user_id, get_user_role, require_driver
 from app.api.routes.bookings import to_booking_response
 from app.core.config import get_settings
 from app.schemas.booking import (
@@ -130,44 +130,63 @@ async def update_delivery_status(
     data: BookingStatusUpdateRequest,
     token: str = Depends(bearer_token),
     driver_id: str = Depends(current_user_id),
-    _driver: dict[str, Any] = Depends(require_driver),
+    driver_claims: dict[str, Any] = Depends(require_driver),
 ) -> BookingStatusUpdateResponse:
     """Transition courier booking delivery status along the delivery lifecycle.
 
-    Supported transitions:
+    Supported transitions for pickup executives:
     - PICKED_UP -> IN_TRANSIT
     - IN_TRANSIT -> OUT_FOR_DELIVERY
     - OUT_FOR_DELIVERY -> DELIVERED
+
+    Only administrators can transition post-pickup bookings to CANCELLED.
     """
+    caller_role = get_user_role(driver_claims)
+    is_admin = caller_role in ("admin", "service_role")
+
+    if data.status == BookingStatus.CANCELLED and not is_admin:
+        raise HTTPException(
+            status_code=403,
+            detail="Forbidden: Only administrators can cancel post-pickup shipments",
+        )
+
     client = SupabaseClient(get_settings())
     try:
         booking = await client.get_booking_admin(token, booking_id)
         if not booking:
             raise HTTPException(status_code=404, detail="Booking not found")
 
-        if str(booking.get("assigned_driver_id")) != driver_id:
+        if not is_admin and str(booking.get("assigned_driver_id")) != driver_id:
             raise HTTPException(status_code=403, detail="Forbidden: Booking is not assigned to you")
 
         current_status = booking.get("status")
 
-        # Validate workflow transitions
-        valid_transitions = {
+        # Validate workflow transitions strictly by role
+        executive_transitions = {
+            BookingStatus.PICKED_UP.value: [BookingStatus.IN_TRANSIT.value],
+            BookingStatus.IN_TRANSIT.value: [BookingStatus.OUT_FOR_DELIVERY.value],
+            BookingStatus.OUT_FOR_DELIVERY.value: [BookingStatus.DELIVERED.value],
+        }
+        admin_transitions = {
+            BookingStatus.PICKUP_ASSIGNED.value: [BookingStatus.CANCELLED.value],
             BookingStatus.PICKED_UP.value: [BookingStatus.IN_TRANSIT.value, BookingStatus.CANCELLED.value],
             BookingStatus.IN_TRANSIT.value: [BookingStatus.OUT_FOR_DELIVERY.value, BookingStatus.CANCELLED.value],
             BookingStatus.OUT_FOR_DELIVERY.value: [BookingStatus.DELIVERED.value, BookingStatus.CANCELLED.value],
         }
 
-        allowed_next = valid_transitions.get(current_status, [])
+        allowed_map = admin_transitions if is_admin else executive_transitions
+        allowed_next = allowed_map.get(current_status, [])
         if data.status.value not in allowed_next:
             raise HTTPException(
                 status_code=400,
                 detail=f"Invalid status transition from '{current_status}' to '{data.status.value}'. Allowed: {allowed_next}",
             )
 
+        target_driver_id = str(booking.get("assigned_driver_id") or driver_id)
         updated_row = await client.update_booking_workflow_status(
             access_token=token,
             booking_id=booking_id,
-            driver_id=driver_id,
+            driver_id=target_driver_id,
             new_status=data.status.value,
         )
 

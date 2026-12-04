@@ -146,14 +146,25 @@ begin
     raise exception 'Booking not found or not assigned to this driver';
   end if;
 
-  -- Validate workflow state transitions
+  -- Validate target status & workflow state transitions
+  if p_new_status not in ('PENDING_PICKUP', 'PICKUP_ASSIGNED', 'PICKED_UP', 'IN_TRANSIT', 'OUT_FOR_DELIVERY', 'DELIVERED', 'CANCELLED') then
+    raise exception 'Invalid target booking status: %', p_new_status;
+  end if;
+
+  if p_new_status = 'CANCELLED' and not v_is_privileged then
+    raise exception 'Forbidden: Only administrators can cancel post-pickup shipments'
+      using errcode = '42501';
+  end if;
+
   if v_current_status = 'PICKED_UP' and p_new_status not in ('IN_TRANSIT', 'CANCELLED') then
     raise exception 'Cannot transition from PICKED_UP to %', p_new_status;
   elsif v_current_status = 'IN_TRANSIT' and p_new_status not in ('OUT_FOR_DELIVERY', 'CANCELLED') then
     raise exception 'Cannot transition from IN_TRANSIT to %', p_new_status;
   elsif v_current_status = 'OUT_FOR_DELIVERY' and p_new_status not in ('DELIVERED', 'CANCELLED') then
     raise exception 'Cannot transition from OUT_FOR_DELIVERY to %', p_new_status;
-  elsif v_current_status in ('PENDING_PICKUP', 'PICKUP_ASSIGNED', 'DELIVERED', 'CANCELLED') then
+  elsif v_current_status = 'PICKUP_ASSIGNED' and not (v_is_privileged and p_new_status = 'CANCELLED') then
+    raise exception 'Cannot transition from PICKUP_ASSIGNED to % via workflow updater', p_new_status;
+  elsif v_current_status in ('PENDING_PICKUP', 'DELIVERED', 'CANCELLED') then
     raise exception 'Cannot transition booking from status % via workflow updater', v_current_status;
   end if;
 

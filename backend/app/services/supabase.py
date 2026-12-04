@@ -175,16 +175,26 @@ class SupabaseClient:
         return rows or []
 
     async def create_pickup_executive(self, access_token: str, record: dict[str, Any]) -> dict[str, Any]:
-        rows = await self._request(
+        result = await self._request(
             "POST",
-            "/rest/v1/pickup_executives",
-            record,
+            "/rest/v1/rpc/register_pickup_executive",
+            {
+                "p_user_id": record["user_id"],
+                "p_employee_code": record["employee_code"],
+                "p_full_name": record["full_name"],
+                "p_phone": record["phone"],
+                "p_vehicle_type": record["vehicle_type"].value
+                if hasattr(record["vehicle_type"], "value")
+                else record["vehicle_type"],
+                "p_vehicle_number": record.get("vehicle_number"),
+                "p_service_city": record["service_city"],
+                "p_service_state": record["service_state"],
+            },
             access_token,
-            {"Prefer": "return=representation"},
         )
-        if not rows:
+        if not result:
             raise SupabaseError("Failed to create pickup executive profile")
-        return rows[0] if isinstance(rows, list) else rows
+        return result if isinstance(result, dict) else result[0]
 
     async def get_executive_profile(self, access_token: str, user_id: str) -> dict[str, Any] | None:
         rows = await self._request(

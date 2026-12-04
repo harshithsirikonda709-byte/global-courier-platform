@@ -402,6 +402,58 @@ class PickupProcessingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(insp_res.json()[0]["packaging_condition"], "MINOR_WEAR")
         self.assertEqual(insp_res.json()[0]["inspection_notes"], "Corner reinforced with tape")
 
+    async def test_driver_cannot_cancel_post_pickup_booking(self):
+        """Non-admin pickup executives cannot cancel post-pickup bookings."""
+        res = await self.client.patch(
+            f"/api/v1/driver/bookings/{self.booking_id}/status",
+            headers=self.driver_headers,
+            json={"status": "CANCELLED"},
+        )
+        self.assertEqual(res.status_code, 403)
+        self.assertIn("Only administrators can cancel post-pickup shipments", res.json()["detail"])
+
+    async def test_admin_can_cancel_in_transit_booking(self):
+        in_transit_row = {
+            **self.base_booking_row,
+            "status": "IN_TRANSIT",
+            "assigned_driver_id": self.driver_id,
+        }
+        cancelled_row = {**in_transit_row, "status": "CANCELLED"}
+        self.request.side_effect = [[in_transit_row], cancelled_row]
+
+        res = await self.client.patch(
+            f"/api/v1/driver/bookings/{self.booking_id}/status",
+            headers=self.admin_headers,
+            json={"status": "CANCELLED"},
+        )
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(res.json()["status"], "CANCELLED")
+
+    async def test_driver_update_executive_profile_success(self):
+        updated_exec = {
+            "user_id": self.driver_id,
+            "employee_code": "EMP-101",
+            "full_name": "Ravi Kumar",
+            "phone": "+919876543299",
+            "vehicle_type": "VAN",
+            "vehicle_number": "TS09VAN001",
+            "service_city": "Hyderabad",
+            "service_state": "Telangana",
+            "is_active": True,
+            "created_at": "2026-11-30T10:00:00Z",
+            "updated_at": "2026-12-01T10:00:00Z",
+        }
+        self.request.return_value = [updated_exec]
+
+        res = await self.client.put(
+            "/api/v1/driver/profile",
+            headers=self.driver_headers,
+            json={"phone": "+919876543299", "vehicle_type": "VAN", "vehicle_number": "TS09VAN001"},
+        )
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(res.json()["vehicle_type"], "VAN")
+        self.assertEqual(res.json()["phone"], "+919876543299")
+
 
 if __name__ == "__main__":
     unittest.main()
