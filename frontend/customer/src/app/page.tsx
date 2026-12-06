@@ -1,191 +1,482 @@
 "use client";
 
-import { useEffect, useMemo, useState, type FormEvent } from "react";
-
-type Shipment = {
-  id: string;
-  sender: string;
-  senderPhone: string;
-  receiver: string;
-  receiverPhone: string;
-  pickup: string;
-  delivery: string;
-  description: string;
-  weight: number;
-  deliveryType: string;
-  payment: string;
-  price: number;
-  status: string;
-  date: string;
-};
-
-type User = {
-  name: string;
-  email: string;
-  password: string;
-};
+import { useCallback, useEffect, useState, type FormEvent } from "react";
+import {
+  ApiError,
+  apiFetch,
+  type BookingResponse,
+  type CustomerProfile,
+  type ParcelCategory,
+  type PricingQuote,
+} from "@/lib/api";
 
 type Page = "dashboard" | "booking" | "tracking" | "shipments" | "profile";
+
+const STATUS_LABELS: Record<string, string> = {
+  PENDING_PICKUP: "Pending Pickup",
+  PICKUP_ASSIGNED: "Pickup Assigned",
+  PICKED_UP: "Picked Up",
+  IN_TRANSIT: "In Transit",
+  OUT_FOR_DELIVERY: "Out for Delivery",
+  DELIVERED: "Delivered",
+  CANCELLED: "Cancelled",
+};
+
+function statusBadgeClass(status: string): string {
+  switch (status) {
+    case "DELIVERED":
+      return "bg-green-100 text-green-800";
+    case "CANCELLED":
+      return "bg-red-100 text-red-700";
+    case "IN_TRANSIT":
+    case "OUT_FOR_DELIVERY":
+      return "bg-blue-100 text-blue-800";
+    default:
+      return "bg-amber-100 text-amber-800";
+  }
+}
+
+function formatDate(iso: string): string {
+  try {
+    return new Date(iso).toLocaleDateString("en-IN", {
+      day: "2-digit",
+      month: "short",
+      year: "numeric",
+    });
+  } catch {
+    return iso;
+  }
+}
 
 export default function Home() {
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [customerName, setCustomerName] = useState("");
+  const [phone, setPhone] = useState("");
+
+  const [token, setToken] = useState<string | null>(null);
   const [loggedIn, setLoggedIn] = useState(false);
+  const [initializing, setInitializing] = useState(true);
   const [registerMode, setRegisterMode] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
+
   const [activePage, setActivePage] = useState<Page>("dashboard");
   const [message, setMessage] = useState("");
   const [messageError, setMessageError] = useState(false);
 
+  const [profile, setProfile] = useState<CustomerProfile | null>(null);
+  const [shipments, setShipments] = useState<BookingResponse[]>([]);
   const [trackingId, setTrackingId] = useState("");
-  const [trackingResult, setTrackingResult] = useState<Shipment | null>(null);
-  const [shipments, setShipments] = useState<Shipment[]>([]);
-  const [users, setUsers] = useState<User[]>([
-    {
-      name: "Demo Customer",
-      email: "customer@gmail.com",
-      password: "123456",
-    },
-  ]);
-  const [ready, setReady] = useState(false);
+  const [trackingResult, setTrackingResult] = useState<BookingResponse | null>(null);
+  const [priceQuote, setPriceQuote] = useState<PricingQuote | null>(null);
 
-  useEffect(() => {
-    try {
-      const savedShipments = localStorage.getItem("courierShipments");
-      const savedUsers = localStorage.getItem("courierUsers");
+  // Booking form controlled values needed for live price calculation + defaults from profile
+  const [pickupState, setPickupState] = useState("Telangana");
+  const [receiverState, setReceiverState] = useState("Karnataka");
+  const [parcelCategory, setParcelCategory] = useState<ParcelCategory>("general");
+  const [parcelWeight, setParcelWeight] = useState("2");
+  const [parcelLength, setParcelLength] = useState("30");
+  const [parcelWidth, setParcelWidth] = useState("20");
+  const [parcelHeight, setParcelHeight] = useState("15");
 
-      if (savedShipments) setShipments(JSON.parse(savedShipments));
-      if (savedUsers) setUsers(JSON.parse(savedUsers));
-    } catch {
-      console.log("Could not load saved data.");
-    }
-    setReady(true);
-  }, []);
-
-  useEffect(() => {
-    if (ready) {
-      localStorage.setItem("courierShipments", JSON.stringify(shipments));
-      localStorage.setItem("courierUsers", JSON.stringify(users));
-    }
-  }, [shipments, users, ready]);
-
-  const processingCount = shipments.filter(
-    (s) => s.status === "Processing"
-  ).length;
-
-  const deliveredCount = shipments.filter(
-    (s) => s.status === "Delivered"
-  ).length;
+  // Editable profile fields
+  const [profileForm, setProfileForm] = useState({
+    full_name: "",
+    phone: "",
+    address_line_1: "",
+    address_line_2: "",
+    city: "",
+    state: "",
+    postal_code: "",
+    country: "India",
+  });
 
   function showMessage(text: string, error = false) {
     setMessage(text);
     setMessageError(error);
   }
 
-  function handleLogin(e: FormEvent<HTMLFormElement>) {
-    e.preventDefault();
+  const clearSession = useCallback(() => {
+    localStorage.removeItem("accessToken");
+    setToken(null);
+    setLoggedIn(false);
+    setProfile(null);
+    setShipments([]);
+    setTrackingResult(null);
+    setPassword("");
+    setActivePage("dashboard");
+  }, []);
 
-    const user = users.find(
-      (u) =>
-        u.email.toLowerCase() === email.trim().toLowerCase() &&
-        u.password === password
-    );
+  const loadAccountData = useCallback(
+    async (authToken: string) => {
+      const [profileRes, bookingsRes] = await Promise.all([
+        apiFetch<CustomerProfile>("/customers/me", {}, authToken),
+        apiFetch<{ items: BookingResponse[]; total: number }>("/bookings", {}, authToken),
+      ]);
 
-    if (!user) {
-      showMessage("Invalid email or password.", true);
-      return;
+      const prof = profileRes.data;
+      setProfile(prof);
+      setCustomerName(prof.full_name);
+      setEmail(prof.email);
+      setPhone(prof.phone || "");
+      setProfileForm({
+        full_name: prof.full_name || "",
+        phone: prof.phone || "",
+        address_line_1: prof.address_line_1 || "",
+        address_line_2: prof.address_line_2 || "",
+        city: prof.city || "",
+        state: prof.state || "",
+        postal_code: prof.postal_code || "",
+        country: prof.country || "India",
+      });
+      if (prof.state) {
+        setPickupState(prof.state);
+      }
+      setShipments(bookingsRes.data.items || []);
+    },
+    []
+  );
+
+  useEffect(() => {
+    let active = true;
+
+    async function initSession() {
+      const savedToken = localStorage.getItem("accessToken");
+      if (!savedToken) {
+        await Promise.resolve();
+        if (active) setInitializing(false);
+        return;
+      }
+
+      try {
+        await loadAccountData(savedToken);
+        if (active) {
+          setToken(savedToken);
+          setLoggedIn(true);
+        }
+      } catch {
+        if (active) clearSession();
+      } finally {
+        if (active) setInitializing(false);
+      }
     }
 
-    setCustomerName(user.name);
-    setEmail(user.email);
-    setLoggedIn(true);
-    setMessage("");
-  }
-
-  function handleRegister(e: FormEvent<HTMLFormElement>) {
-    e.preventDefault();
-
-    if (users.some((u) => u.email.toLowerCase() === email.trim().toLowerCase())) {
-      showMessage("This email is already registered. Please log in.", true);
-      return;
-    }
-
-    const newUser = {
-      name: customerName.trim(),
-      email: email.trim(),
-      password,
+    void initSession();
+    return () => {
+      active = false;
     };
+  }, [loadAccountData, clearSession]);
 
-    if (!newUser.name || password.length < 6 || !email.includes("@")) {
-      showMessage("Enter a valid name, email and password of at least 6 characters.", true);
+  const processingCount = shipments.filter(
+    (s) => s.status !== "DELIVERED" && s.status !== "CANCELLED"
+  ).length;
+
+  const deliveredCount = shipments.filter(
+    (s) => s.status === "DELIVERED"
+  ).length;
+
+  async function handleLogin(e: FormEvent<HTMLFormElement>) {
+    e.preventDefault();
+    setMessage("");
+    setSubmitting(true);
+
+    try {
+      const { data } = await apiFetch<{
+        access_token: string;
+        user_id: string;
+      }>("/auth/login", {
+        method: "POST",
+        body: JSON.stringify({
+          email: email.trim(),
+          password,
+        }),
+      });
+
+      localStorage.setItem("accessToken", data.access_token);
+      setToken(data.access_token);
+      await loadAccountData(data.access_token);
+      setLoggedIn(true);
+      setPassword("");
+      setMessage("");
+    } catch (err) {
+      showMessage(
+        err instanceof Error ? err.message : "Invalid email or password.",
+        true
+      );
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  async function handleRegister(e: FormEvent<HTMLFormElement>) {
+    e.preventDefault();
+    setMessage("");
+
+    if (!customerName.trim() || password.length < 8 || !email.includes("@")) {
+      showMessage(
+        "Enter a valid name, email, and password of at least 8 characters.",
+        true
+      );
       return;
     }
 
-    setUsers([...users, newUser]);
-    setCustomerName(newUser.name);
-    setEmail(newUser.email);
-    setLoggedIn(true);
-    setRegisterMode(false);
-    showMessage("Your account was created successfully!");
+    setSubmitting(true);
+    try {
+      const { status, data } = await apiFetch<{
+        access_token?: string;
+        confirmation_required?: boolean;
+        message?: string;
+      }>("/auth/register", {
+        method: "POST",
+        body: JSON.stringify({
+          email: email.trim(),
+          password,
+          full_name: customerName.trim(),
+          phone: phone.trim() || null,
+        }),
+      });
+
+      if (status === 202 || data.confirmation_required || !data.access_token) {
+        setRegisterMode(false);
+        setPassword("");
+        showMessage(
+          data.message ||
+            "Account created! Check your email to confirm before signing in."
+        );
+        return;
+      }
+
+      localStorage.setItem("accessToken", data.access_token);
+      setToken(data.access_token);
+      await loadAccountData(data.access_token);
+      setLoggedIn(true);
+      setRegisterMode(false);
+      setPassword("");
+      showMessage("Your account was created and synced with Supabase!");
+    } catch (err) {
+      showMessage(
+        err instanceof Error ? err.message : "Registration failed.",
+        true
+      );
+    } finally {
+      setSubmitting(false);
+    }
   }
 
-  function handleBooking(e: FormEvent<HTMLFormElement>) {
+  async function handleEstimatePrice() {
+    setMessage("");
+    try {
+      const { data } = await apiFetch<PricingQuote>("/pricing/calculate", {
+        method: "POST",
+        body: JSON.stringify({
+          weight_kg: Number(parcelWeight) || 1,
+          length_cm: Number(parcelLength) || 10,
+          width_cm: Number(parcelWidth) || 10,
+          height_cm: Number(parcelHeight) || 10,
+          category: parcelCategory,
+          pickup_state: pickupState,
+          receiver_state: receiverState,
+        }),
+      });
+      setPriceQuote(data);
+    } catch (err) {
+      showMessage(
+        err instanceof Error ? err.message : "Could not calculate estimate.",
+        true
+      );
+    }
+  }
+
+  async function handleBooking(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
+    if (!token) return;
 
     const form = e.currentTarget;
-    const data = new FormData(form);
+    const formData = new FormData(form);
+    setMessage("");
+    setSubmitting(true);
 
-    const weight = Number(data.get("weight"));
-    const deliveryType = String(data.get("deliveryType"));
-    const price = Math.round(
-      weight * (deliveryType === "Express" ? 150 : 80)
-    );
-
-    const newShipment: Shipment = {
-      id: "QC" + Date.now().toString().slice(-10),
-      sender: String(data.get("sender")),
-      senderPhone: String(data.get("senderPhone")),
-      receiver: String(data.get("receiver")),
-      receiverPhone: String(data.get("receiverPhone")),
-      pickup: String(data.get("pickup")),
-      delivery: String(data.get("delivery")),
-      description: String(data.get("description")),
-      weight,
-      deliveryType,
-      payment: String(data.get("payment")),
-      price,
-      status: "Processing",
-      date: new Date().toLocaleDateString("en-IN"),
+    const payload = {
+      pickup: {
+        name: String(formData.get("sender")).trim(),
+        phone: String(formData.get("senderPhone")).trim(),
+        address_line_1: String(formData.get("pickupAddress")).trim(),
+        city: String(formData.get("pickupCity")).trim(),
+        state: String(formData.get("pickupState")).trim(),
+        postal_code: String(formData.get("pickupPostalCode")).trim(),
+        country: "India",
+        pickup_date: String(formData.get("pickupDate") || "").trim() || null,
+        pickup_time_slot:
+          String(formData.get("pickupTimeSlot") || "").trim() || null,
+      },
+      receiver: {
+        name: String(formData.get("receiver")).trim(),
+        phone: String(formData.get("receiverPhone")).trim(),
+        email: String(formData.get("receiverEmail") || "").trim() || null,
+        address_line_1: String(formData.get("deliveryAddress")).trim(),
+        city: String(formData.get("deliveryCity")).trim(),
+        state: String(formData.get("deliveryState")).trim(),
+        postal_code: String(formData.get("deliveryPostalCode")).trim(),
+        country: "India",
+      },
+      parcel: {
+        category: parcelCategory,
+        description: String(formData.get("description")).trim(),
+        length_cm: Number(parcelLength),
+        width_cm: Number(parcelWidth),
+        height_cm: Number(parcelHeight),
+        estimated_weight_kg: Number(parcelWeight),
+      },
+      special_instructions:
+        String(formData.get("specialInstructions") || "").trim() || null,
     };
 
-    setShipments((previous) => [newShipment, ...previous]);
-    showMessage("Courier booked successfully! Your tracking ID is " + newShipment.id);
-    form.reset();
-    setActivePage("booking");
+    try {
+      const { data: created } = await apiFetch<BookingResponse>(
+        "/bookings",
+        {
+          method: "POST",
+          body: JSON.stringify(payload),
+        },
+        token
+      );
+
+      setShipments((prev) => [created, ...prev]);
+      setPriceQuote(null);
+      showMessage(
+        `Courier booked successfully! Your tracking ID is ${created.tracking_number}`
+      );
+      form.reset();
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        clearSession();
+        showMessage("Your session expired. Please log in again.", true);
+        return;
+      }
+      showMessage(
+        err instanceof Error ? err.message : "Failed to create booking.",
+        true
+      );
+    } finally {
+      setSubmitting(false);
+    }
   }
 
-  function handleTracking(e: FormEvent<HTMLFormElement>) {
+  async function handleCancelBooking(bookingId: string) {
+    if (!token) return;
+    setMessage("");
+    setSubmitting(true);
+    try {
+      const { data } = await apiFetch<{
+        id: string;
+        tracking_number: string;
+        status: string;
+        message: string;
+      }>(
+        `/bookings/${bookingId}/cancel`,
+        { method: "POST" },
+        token
+      );
+      setShipments((prev) =>
+        prev.map((item) =>
+          item.id === bookingId ? { ...item, status: data.status } : item
+        )
+      );
+      if (trackingResult?.id === bookingId) {
+        setTrackingResult((prev) =>
+          prev ? { ...prev, status: data.status } : null
+        );
+      }
+      showMessage(`Booking ${data.tracking_number} cancelled.`);
+    } catch (err) {
+      showMessage(
+        err instanceof Error ? err.message : "Could not cancel booking.",
+        true
+      );
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  async function handleTracking(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
+    if (!token) return;
 
-    const found = shipments.find(
-      (s) => s.id.toLowerCase() === trackingId.trim().toLowerCase()
-    );
+    setMessage("");
+    setSubmitting(true);
+    try {
+      const { data } = await apiFetch<{ items: BookingResponse[]; total: number }>(
+        "/bookings",
+        {},
+        token
+      );
+      const latest = data.items || [];
+      setShipments(latest);
 
-    setTrackingResult(found || null);
+      const query = trackingId.trim().toLowerCase();
+      const found = latest.find(
+        (b) =>
+          b.tracking_number.toLowerCase() === query ||
+          b.id.toLowerCase() === query
+      );
 
-    if (found) {
-      showMessage("Shipment found successfully!");
-    } else {
-      showMessage("Shipment not found. Please check your tracking ID.", true);
+      setTrackingResult(found || null);
+      if (found) {
+        showMessage("Shipment found successfully!");
+      } else {
+        showMessage("Shipment not found. Please check your tracking ID.", true);
+      }
+    } catch (err) {
+      showMessage(
+        err instanceof Error ? err.message : "Failed to look up shipment.",
+        true
+      );
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  async function handleProfileUpdate(e: FormEvent<HTMLFormElement>) {
+    e.preventDefault();
+    if (!token) return;
+    setMessage("");
+    setSubmitting(true);
+
+    try {
+      const { data: updated } = await apiFetch<CustomerProfile>(
+        "/customers/me",
+        {
+          method: "PUT",
+          body: JSON.stringify({
+            full_name: profileForm.full_name.trim(),
+            phone: profileForm.phone.trim() || null,
+            address_line_1: profileForm.address_line_1.trim() || null,
+            address_line_2: profileForm.address_line_2.trim() || null,
+            city: profileForm.city.trim() || null,
+            state: profileForm.state.trim() || null,
+            postal_code: profileForm.postal_code.trim() || null,
+            country: profileForm.country.trim() || "India",
+          }),
+        },
+        token
+      );
+      setProfile(updated);
+      setCustomerName(updated.full_name);
+      setPhone(updated.phone || "");
+      showMessage("Profile saved to Supabase!");
+    } catch (err) {
+      showMessage(
+        err instanceof Error ? err.message : "Failed to update profile.",
+        true
+      );
+    } finally {
+      setSubmitting(false);
     }
   }
 
   function logout() {
-    setLoggedIn(false);
-    setPassword("");
-    setActivePage("dashboard");
+    clearSession();
     setMessage("");
-    setTrackingResult(null);
   }
 
   const navigation: { id: Page; label: string; icon: string }[] = [
@@ -195,6 +486,16 @@ export default function Home() {
     { id: "shipments", label: "My Shipments", icon: "▤" },
     { id: "profile", label: "My Profile", icon: "♙" },
   ];
+
+  if (initializing) {
+    return (
+      <main className="flex min-h-screen items-center justify-center bg-gradient-to-br from-blue-100 to-slate-200 p-5">
+        <div className="rounded-2xl bg-white px-8 py-6 text-gray-600 shadow-lg">
+          Connecting to QuickCourier backend...
+        </div>
+      </main>
+    );
+  }
 
   if (!loggedIn) {
     return (
@@ -217,18 +518,33 @@ export default function Home() {
             className="space-y-4"
           >
             {registerMode && (
-              <div>
-                <label className="mb-1 block text-sm font-medium text-gray-700">
-                  Full Name
-                </label>
-                <input
-                  required
-                  value={customerName}
-                  onChange={(e) => setCustomerName(e.target.value)}
-                  className="w-full rounded-lg border p-3 text-gray-800"
-                  placeholder="Enter your full name"
-                />
-              </div>
+              <>
+                <div>
+                  <label className="mb-1 block text-sm font-medium text-gray-700">
+                    Full Name
+                  </label>
+                  <input
+                    required
+                    minLength={2}
+                    value={customerName}
+                    onChange={(e) => setCustomerName(e.target.value)}
+                    className="w-full rounded-lg border p-3 text-gray-800"
+                    placeholder="Enter your full name"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-sm font-medium text-gray-700">
+                    Phone Number
+                  </label>
+                  <input
+                    type="tel"
+                    value={phone}
+                    onChange={(e) => setPhone(e.target.value)}
+                    className="w-full rounded-lg border p-3 text-gray-800"
+                    placeholder="+919876543210"
+                  />
+                </div>
+              </>
             )}
 
             <div>
@@ -252,22 +568,33 @@ export default function Home() {
               <input
                 type="password"
                 required
-                minLength={6}
+                minLength={8}
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
                 className="w-full rounded-lg border p-3 text-gray-800"
-                placeholder="Minimum 6 characters"
+                placeholder="Minimum 8 characters"
               />
             </div>
 
             {message && (
-              <p className={`text-sm ${messageError ? "text-red-600" : "text-green-700"}`}>
+              <p
+                className={`text-sm ${
+                  messageError ? "text-red-600" : "text-green-700"
+                }`}
+              >
                 {message}
               </p>
             )}
 
-            <button className="w-full rounded-lg bg-blue-700 p-3 font-semibold text-white hover:bg-blue-800">
-              {registerMode ? "Create Account" : "Login"}
+            <button
+              disabled={submitting}
+              className="w-full rounded-lg bg-blue-700 p-3 font-semibold text-white hover:bg-blue-800 disabled:opacity-60"
+            >
+              {submitting
+                ? "Please wait..."
+                : registerMode
+                  ? "Create Account"
+                  : "Login"}
             </button>
           </form>
 
@@ -283,12 +610,8 @@ export default function Home() {
               : "New customer? Create an account"}
           </button>
 
-          <div className="mt-6 rounded-lg bg-blue-50 p-3 text-center text-sm text-gray-600">
-            Demo login
-            <br />
-            Email: customer@gmail.com
-            <br />
-            Password: 123456
+          <div className="mt-6 rounded-lg bg-blue-50 p-3 text-center text-xs text-gray-600">
+            Connected to FastAPI &amp; Supabase Auth
           </div>
         </div>
       </main>
@@ -303,7 +626,9 @@ export default function Home() {
           <p className="text-xs text-blue-100">Customer Portal</p>
         </div>
         <div className="flex items-center gap-4">
-          <span className="hidden text-sm sm:block">{email}</span>
+          <span className="hidden text-sm sm:block">
+            {profile?.email || email}
+          </span>
           <button
             onClick={logout}
             className="rounded-lg bg-white px-4 py-2 text-sm font-semibold text-blue-800 hover:bg-blue-100"
@@ -351,7 +676,7 @@ export default function Home() {
             <>
               <div className="mb-7">
                 <h2 className="text-3xl font-bold text-gray-800">
-                  Welcome, {customerName || "Customer"}!
+                  Welcome, {profile?.full_name || customerName || "Customer"}!
                 </h2>
                 <p className="mt-2 text-gray-500">
                   Manage your courier bookings and deliveries from here.
@@ -361,7 +686,7 @@ export default function Home() {
               <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-3">
                 {[
                   { title: "Total Shipments", value: shipments.length, icon: "📦" },
-                  { title: "Processing", value: processingCount, icon: "🚚" },
+                  { title: "Active / Processing", value: processingCount, icon: "🚚" },
                   { title: "Delivered", value: deliveredCount, icon: "✅" },
                 ].map((item) => (
                   <div key={item.title} className="rounded-xl bg-white p-6 shadow-sm">
@@ -415,13 +740,22 @@ export default function Home() {
                 ) : (
                   <div className="space-y-3">
                     {shipments.slice(0, 3).map((s) => (
-                      <div key={s.id} className="flex flex-wrap justify-between gap-2 border-b pb-3">
+                      <div
+                        key={s.id}
+                        className="flex flex-wrap justify-between gap-2 border-b pb-3"
+                      >
                         <div>
-                          <p className="font-semibold text-gray-800">{s.id}</p>
-                          <p className="text-sm text-gray-500">To: {s.receiver}</p>
+                          <p className="font-semibold text-gray-800">
+                            {s.tracking_number}
+                          </p>
+                          <p className="text-sm text-gray-500">
+                            To: {s.receiver.name} ({s.receiver.city})
+                          </p>
                         </div>
-                        <span className="h-fit rounded-full bg-amber-100 px-3 py-1 text-sm text-amber-800">
-                          {s.status}
+                        <span
+                          className={`h-fit rounded-full px-3 py-1 text-sm ${statusBadgeClass(s.status)}`}
+                        >
+                          {STATUS_LABELS[s.status] || s.status}
                         </span>
                       </div>
                     ))}
@@ -443,26 +777,108 @@ export default function Home() {
               <form onSubmit={handleBooking} className="max-w-4xl space-y-6">
                 <section className="rounded-xl bg-white p-5 shadow-sm md:p-7">
                   <h3 className="mb-5 border-b pb-3 text-lg font-bold text-blue-800">
-                    Sender Details
+                    Pickup Details
                   </h3>
                   <div className="grid gap-4 md:grid-cols-2">
                     <div>
                       <label className="mb-1 block text-sm font-medium text-gray-700">
                         Sender Name *
                       </label>
-                      <input name="sender" required className="w-full rounded-lg border p-3 text-gray-800" placeholder="Sender full name" />
+                      <input
+                        name="sender"
+                        required
+                        defaultValue={profile?.full_name || ""}
+                        className="w-full rounded-lg border p-3 text-gray-800"
+                        placeholder="Sender full name"
+                      />
                     </div>
                     <div>
                       <label className="mb-1 block text-sm font-medium text-gray-700">
                         Sender Phone *
                       </label>
-                      <input name="senderPhone" type="tel" required pattern="[0-9]{10}" title="Enter a 10-digit phone number" className="w-full rounded-lg border p-3 text-gray-800" placeholder="10-digit mobile number" />
+                      <input
+                        name="senderPhone"
+                        type="tel"
+                        required
+                        minLength={7}
+                        defaultValue={profile?.phone || ""}
+                        className="w-full rounded-lg border p-3 text-gray-800"
+                        placeholder="+919876543210"
+                      />
                     </div>
                     <div className="md:col-span-2">
                       <label className="mb-1 block text-sm font-medium text-gray-700">
-                        Pickup Address *
+                        Pickup Street Address *
                       </label>
-                      <textarea name="pickup" required rows={2} className="w-full rounded-lg border p-3 text-gray-800" placeholder="Complete pickup address" />
+                      <input
+                        name="pickupAddress"
+                        required
+                        minLength={3}
+                        defaultValue={profile?.address_line_1 || ""}
+                        className="w-full rounded-lg border p-3 text-gray-800"
+                        placeholder="House no, street, locality"
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-sm font-medium text-gray-700">
+                        Pickup City *
+                      </label>
+                      <input
+                        name="pickupCity"
+                        required
+                        defaultValue={profile?.city || ""}
+                        className="w-full rounded-lg border p-3 text-gray-800"
+                        placeholder="Hyderabad"
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-sm font-medium text-gray-700">
+                        Pickup State *
+                      </label>
+                      <input
+                        name="pickupState"
+                        required
+                        value={pickupState}
+                        onChange={(e) => setPickupState(e.target.value)}
+                        className="w-full rounded-lg border p-3 text-gray-800"
+                        placeholder="Telangana"
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-sm font-medium text-gray-700">
+                        Pickup PIN / Postal Code *
+                      </label>
+                      <input
+                        name="pickupPostalCode"
+                        required
+                        minLength={3}
+                        defaultValue={profile?.postal_code || ""}
+                        className="w-full rounded-lg border p-3 text-gray-800"
+                        placeholder="500033"
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-sm font-medium text-gray-700">
+                        Preferred Pickup Date
+                      </label>
+                      <input
+                        name="pickupDate"
+                        type="date"
+                        className="w-full rounded-lg border p-3 text-gray-800"
+                      />
+                    </div>
+                    <div className="md:col-span-2">
+                      <label className="mb-1 block text-sm font-medium text-gray-700">
+                        Pickup Time Slot
+                      </label>
+                      <select
+                        name="pickupTimeSlot"
+                        className="w-full rounded-lg border p-3 text-gray-800"
+                      >
+                        <option value="09:00 - 12:00">09:00 - 12:00</option>
+                        <option value="12:00 - 15:00">12:00 - 15:00</option>
+                        <option value="15:00 - 18:00">15:00 - 18:00</option>
+                      </select>
                     </div>
                   </div>
                 </section>
@@ -476,67 +892,229 @@ export default function Home() {
                       <label className="mb-1 block text-sm font-medium text-gray-700">
                         Receiver Name *
                       </label>
-                      <input name="receiver" required className="w-full rounded-lg border p-3 text-gray-800" placeholder="Receiver full name" />
+                      <input
+                        name="receiver"
+                        required
+                        className="w-full rounded-lg border p-3 text-gray-800"
+                        placeholder="Receiver full name"
+                      />
                     </div>
                     <div>
                       <label className="mb-1 block text-sm font-medium text-gray-700">
                         Receiver Phone *
                       </label>
-                      <input name="receiverPhone" type="tel" required pattern="[0-9]{10}" title="Enter a 10-digit phone number" className="w-full rounded-lg border p-3 text-gray-800" placeholder="10-digit mobile number" />
+                      <input
+                        name="receiverPhone"
+                        type="tel"
+                        required
+                        minLength={7}
+                        className="w-full rounded-lg border p-3 text-gray-800"
+                        placeholder="+919876543211"
+                      />
                     </div>
                     <div className="md:col-span-2">
                       <label className="mb-1 block text-sm font-medium text-gray-700">
-                        Delivery Address *
+                        Receiver Email (optional)
                       </label>
-                      <textarea name="delivery" required rows={2} className="w-full rounded-lg border p-3 text-gray-800" placeholder="Complete delivery address" />
+                      <input
+                        name="receiverEmail"
+                        type="email"
+                        className="w-full rounded-lg border p-3 text-gray-800"
+                        placeholder="receiver@example.com"
+                      />
+                    </div>
+                    <div className="md:col-span-2">
+                      <label className="mb-1 block text-sm font-medium text-gray-700">
+                        Delivery Street Address *
+                      </label>
+                      <input
+                        name="deliveryAddress"
+                        required
+                        minLength={3}
+                        className="w-full rounded-lg border p-3 text-gray-800"
+                        placeholder="Complete delivery street address"
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-sm font-medium text-gray-700">
+                        Delivery City *
+                      </label>
+                      <input
+                        name="deliveryCity"
+                        required
+                        className="w-full rounded-lg border p-3 text-gray-800"
+                        placeholder="Bengaluru"
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-sm font-medium text-gray-700">
+                        Delivery State *
+                      </label>
+                      <input
+                        name="deliveryState"
+                        required
+                        value={receiverState}
+                        onChange={(e) => setReceiverState(e.target.value)}
+                        className="w-full rounded-lg border p-3 text-gray-800"
+                        placeholder="Karnataka"
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-sm font-medium text-gray-700">
+                        Delivery PIN / Postal Code *
+                      </label>
+                      <input
+                        name="deliveryPostalCode"
+                        required
+                        minLength={3}
+                        className="w-full rounded-lg border p-3 text-gray-800"
+                        placeholder="560038"
+                      />
                     </div>
                   </div>
                 </section>
 
                 <section className="rounded-xl bg-white p-5 shadow-sm md:p-7">
                   <h3 className="mb-5 border-b pb-3 text-lg font-bold text-blue-800">
-                    Parcel Details
+                    Parcel Details &amp; Dimensions
                   </h3>
                   <div className="grid gap-4 md:grid-cols-2">
                     <div>
                       <label className="mb-1 block text-sm font-medium text-gray-700">
+                        Parcel Category *
+                      </label>
+                      <select
+                        value={parcelCategory}
+                        onChange={(e) =>
+                          setParcelCategory(e.target.value as ParcelCategory)
+                        }
+                        className="w-full rounded-lg border p-3 text-gray-800"
+                      >
+                        <option value="general">General</option>
+                        <option value="document">Document</option>
+                        <option value="electronics">Electronics</option>
+                        <option value="clothing">Clothing</option>
+                        <option value="fragile">Fragile</option>
+                        <option value="perishable">Perishable</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-sm font-medium text-gray-700">
                         Parcel Description *
                       </label>
-                      <input name="description" required className="w-full rounded-lg border p-3 text-gray-800" placeholder="Example: Books, clothes" />
+                      <input
+                        name="description"
+                        required
+                        className="w-full rounded-lg border p-3 text-gray-800"
+                        placeholder="Example: Books, laptop, clothes"
+                      />
                     </div>
                     <div>
                       <label className="mb-1 block text-sm font-medium text-gray-700">
-                        Weight (kg) *
+                        Estimated Weight (kg) *
                       </label>
-                      <input name="weight" type="number" min="0.1" max="100" step="0.1" required className="w-full rounded-lg border p-3 text-gray-800" placeholder="Example: 2" />
+                      <input
+                        type="number"
+                        min="0.1"
+                        max="1000"
+                        step="0.1"
+                        required
+                        value={parcelWeight}
+                        onChange={(e) => setParcelWeight(e.target.value)}
+                        className="w-full rounded-lg border p-3 text-gray-800"
+                      />
                     </div>
                     <div>
                       <label className="mb-1 block text-sm font-medium text-gray-700">
-                        Delivery Type *
+                        Length (cm) *
                       </label>
-                      <select name="deliveryType" required className="w-full rounded-lg border p-3 text-gray-800">
-                        <option value="Standard">Standard Delivery</option>
-                        <option value="Express">Express Delivery</option>
-                      </select>
+                      <input
+                        type="number"
+                        min="1"
+                        max="500"
+                        step="0.5"
+                        required
+                        value={parcelLength}
+                        onChange={(e) => setParcelLength(e.target.value)}
+                        className="w-full rounded-lg border p-3 text-gray-800"
+                      />
                     </div>
                     <div>
                       <label className="mb-1 block text-sm font-medium text-gray-700">
-                        Payment Method *
+                        Width (cm) *
                       </label>
-                      <select name="payment" required className="w-full rounded-lg border p-3 text-gray-800">
-                        <option value="Cash on Delivery">Cash on Delivery</option>
-                        <option value="Online Payment">Online Payment (demo only)</option>
-                        <option value="Pay at Pickup">Pay at Pickup</option>
-                      </select>
+                      <input
+                        type="number"
+                        min="1"
+                        max="500"
+                        step="0.5"
+                        required
+                        value={parcelWidth}
+                        onChange={(e) => setParcelWidth(e.target.value)}
+                        className="w-full rounded-lg border p-3 text-gray-800"
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-sm font-medium text-gray-700">
+                        Height (cm) *
+                      </label>
+                      <input
+                        type="number"
+                        min="1"
+                        max="500"
+                        step="0.5"
+                        required
+                        value={parcelHeight}
+                        onChange={(e) => setParcelHeight(e.target.value)}
+                        className="w-full rounded-lg border p-3 text-gray-800"
+                      />
+                    </div>
+                    <div className="md:col-span-2">
+                      <label className="mb-1 block text-sm font-medium text-gray-700">
+                        Special Instructions (optional)
+                      </label>
+                      <input
+                        name="specialInstructions"
+                        className="w-full rounded-lg border p-3 text-gray-800"
+                        placeholder="Handle with care, call on arrival, etc."
+                      />
                     </div>
                   </div>
-                  <div className="mt-5 rounded-lg bg-blue-50 p-4 text-sm text-blue-900">
-                    <strong>Estimated pricing (demo):</strong> Standard ₹80 per kg; Express ₹150 per kg. Final charges may differ.
+
+                  <div className="mt-5 flex flex-wrap items-center justify-between gap-3 rounded-lg bg-blue-50 p-4 text-sm text-blue-900">
+                    <div>
+                      {priceQuote ? (
+                        <>
+                          <strong>Estimated Total: ₹{priceQuote.total_price}</strong>{" "}
+                          <span className="text-blue-700">
+                            (Chargeable {priceQuote.chargeable_weight_kg} kg •
+                            Subtotal ₹{priceQuote.subtotal} + 18% GST ₹
+                            {priceQuote.tax_amount})
+                          </span>
+                        </>
+                      ) : (
+                        <span>
+                          Click <strong>Calculate Estimate</strong> to preview
+                          live backend pricing (including volumetric weight &amp;
+                          GST).
+                        </span>
+                      )}
+                    </div>
+                    <button
+                      type="button"
+                      onClick={handleEstimatePrice}
+                      className="rounded-lg border border-blue-700 bg-white px-4 py-2 font-semibold text-blue-700 hover:bg-blue-100"
+                    >
+                      Calculate Estimate
+                    </button>
                   </div>
                 </section>
 
-                <button className="w-full rounded-lg bg-blue-700 px-6 py-4 font-bold text-white shadow hover:bg-blue-800 md:w-auto">
-                  Confirm Courier Booking
+                <button
+                  disabled={submitting}
+                  className="w-full rounded-lg bg-blue-700 px-6 py-4 font-bold text-white shadow hover:bg-blue-800 disabled:opacity-60 md:w-auto"
+                >
+                  {submitting ? "Booking..." : "Confirm Courier Booking"}
                 </button>
               </form>
             </>
@@ -550,7 +1128,10 @@ export default function Home() {
               <p className="mb-6 text-gray-500">
                 Enter your tracking ID to check your parcel status.
               </p>
-              <form onSubmit={handleTracking} className="max-w-xl rounded-xl bg-white p-6 shadow-sm">
+              <form
+                onSubmit={handleTracking}
+                className="max-w-xl rounded-xl bg-white p-6 shadow-sm"
+              >
                 <label className="mb-2 block font-medium text-gray-700">
                   Tracking ID
                 </label>
@@ -559,10 +1140,13 @@ export default function Home() {
                   onChange={(e) => setTrackingId(e.target.value)}
                   required
                   className="mb-4 w-full rounded-lg border p-3 text-gray-800"
-                  placeholder="Example: QC1234567890"
+                  placeholder="Example: GCP-20261201-ABC123"
                 />
-                <button className="rounded-lg bg-blue-700 px-6 py-3 font-semibold text-white hover:bg-blue-800">
-                  Track Now
+                <button
+                  disabled={submitting}
+                  className="rounded-lg bg-blue-700 px-6 py-3 font-semibold text-white hover:bg-blue-800 disabled:opacity-60"
+                >
+                  {submitting ? "Searching..." : "Track Now"}
                 </button>
               </form>
 
@@ -571,13 +1155,37 @@ export default function Home() {
                   <h3 className="mb-4 text-xl font-bold text-blue-800">
                     Shipment Details
                   </h3>
-                  <p className="mb-2 text-gray-700"><strong>Tracking ID:</strong> {trackingResult.id}</p>
-                  <p className="mb-2 text-gray-700"><strong>Receiver:</strong> {trackingResult.receiver}</p>
-                  <p className="mb-2 text-gray-700"><strong>Delivery Address:</strong> {trackingResult.delivery}</p>
-                  <p className="mb-2 text-gray-700"><strong>Delivery Type:</strong> {trackingResult.deliveryType}</p>
-                  <p className="mb-2 text-gray-700"><strong>Booking Date:</strong> {trackingResult.date}</p>
-                  <p className="mt-4 inline-block rounded-full bg-amber-100 px-4 py-2 font-semibold text-amber-800">
-                    Status: {trackingResult.status}
+                  <p className="mb-2 text-gray-700">
+                    <strong>Tracking ID:</strong> {trackingResult.tracking_number}
+                  </p>
+                  <p className="mb-2 text-gray-700">
+                    <strong>Receiver:</strong> {trackingResult.receiver.name}
+                  </p>
+                  <p className="mb-2 text-gray-700">
+                    <strong>Delivery Address:</strong>{" "}
+                    {trackingResult.receiver.address_line_1},{" "}
+                    {trackingResult.receiver.city},{" "}
+                    {trackingResult.receiver.state}
+                  </p>
+                  <p className="mb-2 text-gray-700">
+                    <strong>Category:</strong> {trackingResult.parcel.category}
+                  </p>
+                  <p className="mb-2 text-gray-700">
+                    <strong>Estimated / Final Price:</strong> ₹
+                    {trackingResult.final_price ??
+                      trackingResult.estimated_price ??
+                      "—"}
+                  </p>
+                  <p className="mb-2 text-gray-700">
+                    <strong>Booking Date:</strong>{" "}
+                    {formatDate(trackingResult.created_at)}
+                  </p>
+                  <p
+                    className={`mt-4 inline-block rounded-full px-4 py-2 font-semibold ${statusBadgeClass(trackingResult.status)}`}
+                  >
+                    Status:{" "}
+                    {STATUS_LABELS[trackingResult.status] ||
+                      trackingResult.status}
                   </p>
                 </div>
               )}
@@ -590,35 +1198,57 @@ export default function Home() {
                 My Shipments
               </h2>
               <p className="mb-6 text-gray-500">
-                View all your courier bookings.
+                View all your courier bookings stored in Supabase.
               </p>
               <div className="overflow-x-auto rounded-xl bg-white p-5 shadow-sm">
                 {shipments.length === 0 ? (
                   <p className="py-5 text-gray-500">No shipments booked yet.</p>
                 ) : (
-                  <table className="w-full min-w-[750px] text-left text-sm">
+                  <table className="w-full min-w-[780px] text-left text-sm">
                     <thead>
                       <tr className="border-b text-gray-500">
                         <th className="p-3">Tracking ID</th>
                         <th className="p-3">Receiver</th>
-                        <th className="p-3">Delivery Type</th>
+                        <th className="p-3">Category</th>
                         <th className="p-3">Price</th>
                         <th className="p-3">Date</th>
                         <th className="p-3">Status</th>
+                        <th className="p-3">Action</th>
                       </tr>
                     </thead>
                     <tbody>
                       {shipments.map((s) => (
                         <tr key={s.id} className="border-b text-gray-700">
-                          <td className="p-3 font-semibold">{s.id}</td>
-                          <td className="p-3">{s.receiver}</td>
-                          <td className="p-3">{s.deliveryType}</td>
-                          <td className="p-3">₹{s.price}</td>
-                          <td className="p-3">{s.date}</td>
+                          <td className="p-3 font-semibold">
+                            {s.tracking_number}
+                          </td>
                           <td className="p-3">
-                            <span className="rounded-full bg-amber-100 px-3 py-1 text-amber-800">
-                              {s.status}
+                            {s.receiver.name} ({s.receiver.city})
+                          </td>
+                          <td className="p-3 capitalize">
+                            {s.parcel.category}
+                          </td>
+                          <td className="p-3">
+                            ₹{s.final_price ?? s.estimated_price ?? "—"}
+                          </td>
+                          <td className="p-3">{formatDate(s.created_at)}</td>
+                          <td className="p-3">
+                            <span
+                              className={`rounded-full px-3 py-1 ${statusBadgeClass(s.status)}`}
+                            >
+                              {STATUS_LABELS[s.status] || s.status}
                             </span>
+                          </td>
+                          <td className="p-3">
+                            {s.status === "PENDING_PICKUP" && (
+                              <button
+                                onClick={() => handleCancelBooking(s.id)}
+                                disabled={submitting}
+                                className="rounded border border-red-600 px-3 py-1 text-xs font-semibold text-red-600 hover:bg-red-50 disabled:opacity-50"
+                              >
+                                Cancel
+                              </button>
+                            )}
                           </td>
                         </tr>
                       ))}
@@ -634,37 +1264,149 @@ export default function Home() {
               <h2 className="mb-6 text-3xl font-bold text-gray-800">
                 My Profile
               </h2>
-              <div className="max-w-xl rounded-xl bg-white p-7 shadow-sm">
-                <div className="mb-5 text-5xl">👤</div>
-                <p className="mb-4 text-gray-500">Customer Account Information</p>
-                <div className="space-y-4">
+              <div className="max-w-2xl rounded-xl bg-white p-7 shadow-sm">
+                <div className="mb-5 flex items-center gap-4">
+                  <div className="text-5xl">👤</div>
                   <div>
-                    <p className="text-sm text-gray-500">Customer Name</p>
-                    <p className="font-semibold text-gray-800">{customerName || "Demo Customer"}</p>
-                  </div>
-                  <div>
-                    <p className="text-sm text-gray-500">Email Address</p>
-                    <p className="font-semibold text-gray-800">{email}</p>
-                  </div>
-                  <div>
-                    <p className="text-sm text-gray-500">Account Type</p>
-                    <p className="font-semibold text-gray-800">Customer</p>
-                  </div>
-                  <div>
-                    <p className="text-sm text-gray-500">Total Bookings</p>
-                    <p className="font-semibold text-gray-800">{shipments.length}</p>
+                    <p className="font-bold text-gray-800">
+                      {profile?.email || email}
+                    </p>
+                    <p className="text-sm text-gray-500">
+                      Total Bookings: {shipments.length} • Synced with Supabase
+                    </p>
                   </div>
                 </div>
+
+                <form onSubmit={handleProfileUpdate} className="space-y-4">
+                  <div className="grid gap-4 md:grid-cols-2">
+                    <div>
+                      <label className="mb-1 block text-sm font-medium text-gray-700">
+                        Full Name *
+                      </label>
+                      <input
+                        required
+                        minLength={2}
+                        value={profileForm.full_name}
+                        onChange={(e) =>
+                          setProfileForm({
+                            ...profileForm,
+                            full_name: e.target.value,
+                          })
+                        }
+                        className="w-full rounded-lg border p-3 text-gray-800"
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-sm font-medium text-gray-700">
+                        Phone Number
+                      </label>
+                      <input
+                        value={profileForm.phone}
+                        onChange={(e) =>
+                          setProfileForm({
+                            ...profileForm,
+                            phone: e.target.value,
+                          })
+                        }
+                        className="w-full rounded-lg border p-3 text-gray-800"
+                        placeholder="+919876543210"
+                      />
+                    </div>
+                    <div className="md:col-span-2">
+                      <label className="mb-1 block text-sm font-medium text-gray-700">
+                        Address Line 1
+                      </label>
+                      <input
+                        value={profileForm.address_line_1}
+                        onChange={(e) =>
+                          setProfileForm({
+                            ...profileForm,
+                            address_line_1: e.target.value,
+                          })
+                        }
+                        className="w-full rounded-lg border p-3 text-gray-800"
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-sm font-medium text-gray-700">
+                        City
+                      </label>
+                      <input
+                        value={profileForm.city}
+                        onChange={(e) =>
+                          setProfileForm({
+                            ...profileForm,
+                            city: e.target.value,
+                          })
+                        }
+                        className="w-full rounded-lg border p-3 text-gray-800"
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-sm font-medium text-gray-700">
+                        State
+                      </label>
+                      <input
+                        value={profileForm.state}
+                        onChange={(e) =>
+                          setProfileForm({
+                            ...profileForm,
+                            state: e.target.value,
+                          })
+                        }
+                        className="w-full rounded-lg border p-3 text-gray-800"
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-sm font-medium text-gray-700">
+                        Postal Code
+                      </label>
+                      <input
+                        value={profileForm.postal_code}
+                        onChange={(e) =>
+                          setProfileForm({
+                            ...profileForm,
+                            postal_code: e.target.value,
+                          })
+                        }
+                        className="w-full rounded-lg border p-3 text-gray-800"
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-sm font-medium text-gray-700">
+                        Country
+                      </label>
+                      <input
+                        value={profileForm.country}
+                        onChange={(e) =>
+                          setProfileForm({
+                            ...profileForm,
+                            country: e.target.value,
+                          })
+                        }
+                        className="w-full rounded-lg border p-3 text-gray-800"
+                      />
+                    </div>
+                  </div>
+                  <button
+                    disabled={submitting}
+                    className="rounded-lg bg-blue-700 px-6 py-3 font-semibold text-white hover:bg-blue-800 disabled:opacity-60"
+                  >
+                    {submitting ? "Saving..." : "Save Profile"}
+                  </button>
+                </form>
               </div>
             </>
           )}
 
           {message && (
-            <div className={`mt-6 max-w-4xl rounded-lg p-4 font-medium ${
-              messageError
-                ? "bg-red-50 text-red-700"
-                : "bg-green-50 text-green-800"
-            }`}>
+            <div
+              className={`mt-6 max-w-4xl rounded-lg p-4 font-medium ${
+                messageError
+                  ? "bg-red-50 text-red-700"
+                  : "bg-green-50 text-green-800"
+              }`}
+            >
               {message}
             </div>
           )}
