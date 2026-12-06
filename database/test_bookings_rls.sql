@@ -236,6 +236,36 @@ begin
   if not v_denied then
     raise exception 'SECURITY VIOLATION: Customer registered as pickup executive via RPC';
   end if;
+
+  -- 4e-2. Customer passing real assigned driver UUID on b0ca...002 STILL cannot inspect or update workflow
+  v_denied := false;
+  begin
+    perform public.inspect_parcel_and_pickup(
+      'b0ca0187-87ef-44a6-9761-546340000002',
+      'a0ca0187-87ef-44a6-9761-546340000003',
+      1.0, 10.0, 10.0, 10.0, 'ORIGINAL', 0.01
+    );
+  exception when insufficient_privilege then
+    v_denied := true;
+  end;
+  if not v_denied then
+    raise exception 'SECURITY VIOLATION: Customer inspected booking using real driver UUID';
+  end if;
+
+  -- 4e-3. Customer with spoofed user_metadata.role='admin' STILL cannot invoke privileged RPCs
+  perform set_config('request.jwt.claims', '{"sub":"a0ca0187-87ef-44a6-9761-546340000001","role":"authenticated","user_metadata":{"role":"admin"}}', true);
+  v_denied := false;
+  begin
+    perform public.assign_pickup_executive(
+      'b0ca0187-87ef-44a6-9761-546340000001',
+      'a0ca0187-87ef-44a6-9761-546340000003'
+    );
+  exception when insufficient_privilege then
+    v_denied := true;
+  end;
+  if not v_denied then
+    raise exception 'SECURITY VIOLATION: Customer with spoofed user_metadata invoked assign_pickup_executive';
+  end if;
 end;
 $$;
 

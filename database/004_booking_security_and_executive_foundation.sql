@@ -186,6 +186,39 @@ grant all on public.parcel_inspections to service_role;
 -- =========================================================================
 -- 4. Hardened Authorization & Executive / Inspection RPCs
 -- =========================================================================
+-- Helper: Identify trusted admin or service_role caller using JWT claims (never current_user)
+create or replace function public.is_privileged_caller()
+returns boolean
+language plpgsql
+stable
+security definer
+set search_path = ''
+as $$
+declare
+  v_claims jsonb := coalesce(nullif(current_setting('request.jwt.claims', true), ''), '{}')::jsonb;
+  v_active_role text := coalesce(nullif(current_setting('role', true), ''), 'none');
+  v_jwt_role text := coalesce(
+    nullif(current_setting('request.jwt.claim.role', true), ''),
+    nullif(v_claims ->> 'role', ''),
+    v_active_role
+  );
+  v_app_role text := coalesce(v_claims -> 'app_metadata' ->> 'role', '');
+begin
+  if v_jwt_role = 'service_role' and v_active_role <> 'authenticated' then
+    return true;
+  end if;
+
+  if v_jwt_role = 'authenticated' and v_app_role = 'admin' then
+    return true;
+  end if;
+
+  return false;
+end;
+$$;
+
+revoke all on function public.is_privileged_caller() from public, anon;
+grant execute on function public.is_privileged_caller() to authenticated, service_role;
+
 -- Parameterless executive check uses auth.uid() directly (prevents UUID probing
 -- and strictly blocks deactivated executives even with stale JWT claims).
 create or replace function public.is_authorized_executive()
@@ -195,10 +228,11 @@ stable
 security definer
 set search_path = ''
 as $$
-  select exists (
-    select 1 from public.pickup_executives
-    where user_id = auth.uid() and is_active = true
-  );
+  select auth.uid() is not null
+    and exists (
+      select 1 from public.pickup_executives
+      where user_id = auth.uid() and is_active = true
+    );
 $$;
 
 revoke all on function public.is_authorized_executive() from public, anon;
@@ -235,10 +269,9 @@ set search_path = ''
 as $$
 declare
   v_exec public.pickup_executives;
-  v_app_role text := coalesce(auth.jwt() -> 'app_metadata' ->> 'role', '');
 begin
-  if current_user not in ('postgres', 'service_role') and v_app_role <> 'admin' then
-    raise exception 'Forbidden: Administrator authorization required to register pickup executives'
+  if not public.is_privileged_caller() then
+    raise exception 'Forbidden: Administrator or service_role authorization required to register pickup executives'
       using errcode = '42501';
   end if;
 
@@ -267,7 +300,7 @@ begin
 end;
 $$;
 
--- Hardened assign_pickup_executive: verifies caller is admin/service_role AND executive is active if registered
+-- Hardened assign_pickup_executive: verifies caller via trusted JWT claims AND executive is active
 create or replace function public.assign_pickup_executive(
   p_booking_id uuid,
   p_driver_id uuid
@@ -279,10 +312,9 @@ set search_path = ''
 as $$
 declare
   v_booking public.bookings;
-  v_app_role text := coalesce(auth.jwt() -> 'app_metadata' ->> 'role', '');
 begin
-  if current_user not in ('postgres', 'service_role') and v_app_role <> 'admin' then
-    raise exception 'Forbidden: Administrator authorization required to assign pickup executives'
+  if not public.is_privileged_caller() then
+    raise exception 'Forbidden: Administrator or service_role authorization required to assign pickup executives'
       using errcode = '42501';
   end if;
 
@@ -309,7 +341,7 @@ begin
 end;
 $$;
 
--- Hardened inspect_parcel_and_pickup: supports packaging_condition + inspection_notes and writes audit row
+-- Hardened inspect_parcel_and_pickup: verifies JWT caller, active executive ownership, and assignment independently
 create or replace function public.inspect_parcel_and_pickup(
   p_booking_id uuid,
   p_driver_id uuid,
@@ -330,12 +362,17 @@ set search_path = ''
 as $$
 declare
   v_booking public.bookings;
-  v_app_role text := coalesce(auth.jwt() -> 'app_metadata' ->> 'role', '');
-  v_is_privileged boolean := (current_user in ('postgres', 'service_role') or v_app_role = 'admin');
+  v_caller_uid uuid := auth.uid();
+  v_is_privileged boolean := public.is_privileged_caller();
   v_is_driver boolean := public.is_authorized_executive();
 begin
   if not v_is_privileged and not v_is_driver then
     raise exception 'Forbidden: Authorized pickup executive or administrator required'
+      using errcode = '42501';
+  end if;
+
+  if not v_is_privileged and (v_caller_uid is null or p_driver_id <> v_caller_uid) then
+    raise exception 'Forbidden: Cannot inspect parcel on behalf of another executive'
       using errcode = '42501';
   end if;
 
@@ -355,6 +392,30 @@ begin
     raise exception 'Final price cannot be negative';
   end if;
 
+  -- Independently fetch and verify booking ownership & assignment
+  select * into v_booking from public.bookings where id = p_booking_id;
+  if not found then
+    raise exception 'Booking not found';
+  end if;
+
+  if v_booking.assigned_driver_id is null then
+    raise exception 'Forbidden: Booking has no assigned pickup executive'
+      using errcode = '42501';
+  end if;
+
+  if not v_is_privileged and v_booking.assigned_driver_id <> v_caller_uid then
+    raise exception 'Forbidden: Booking is not assigned to caller'
+      using errcode = '42501';
+  end if;
+
+  if v_is_privileged and v_booking.assigned_driver_id <> p_driver_id then
+    raise exception 'Booking is not assigned to driver %', p_driver_id;
+  end if;
+
+  if v_booking.status <> 'PICKUP_ASSIGNED' then
+    raise exception 'Booking must be in PICKUP_ASSIGNED status to inspect (current: %)', v_booking.status;
+  end if;
+
   update public.bookings
   set actual_weight_kg = p_actual_weight,
       actual_length_cm = p_actual_length,
@@ -368,16 +429,7 @@ begin
       status = 'PICKED_UP',
       updated_at = now()
   where id = p_booking_id
-    and (
-      (v_is_privileged and assigned_driver_id = p_driver_id)
-      or (not v_is_privileged and assigned_driver_id = auth.uid() and p_driver_id = auth.uid())
-    )
-    and status = 'PICKUP_ASSIGNED'
   returning * into v_booking;
-
-  if not found then
-    raise exception 'Booking not found, not assigned to driver, or not in PICKUP_ASSIGNED status';
-  end if;
 
   insert into public.parcel_inspections (
     booking_id,
@@ -392,7 +444,7 @@ begin
     calculated_final_price
   ) values (
     v_booking.id,
-    coalesce(auth.uid(), p_driver_id),
+    coalesce(v_caller_uid, v_booking.assigned_driver_id),
     p_actual_weight,
     p_actual_length,
     p_actual_width,
@@ -410,7 +462,7 @@ $$;
 -- Drop old 9-arg signature of inspect_parcel_and_pickup so PostgREST has no overloaded ambiguity
 drop function if exists public.inspect_parcel_and_pickup(uuid, uuid, numeric, numeric, numeric, numeric, text, numeric, text);
 
--- Hardened update_booking_workflow_status
+-- Hardened update_booking_workflow_status: verifies JWT caller, executive ownership, and strict transitions
 create or replace function public.update_booking_workflow_status(
   p_booking_id uuid,
   p_driver_id uuid,
@@ -424,12 +476,17 @@ as $$
 declare
   v_booking public.bookings;
   v_current_status text;
-  v_app_role text := coalesce(auth.jwt() -> 'app_metadata' ->> 'role', '');
-  v_is_privileged boolean := (current_user in ('postgres', 'service_role') or v_app_role = 'admin');
+  v_caller_uid uuid := auth.uid();
+  v_is_privileged boolean := public.is_privileged_caller();
   v_is_driver boolean := public.is_authorized_executive();
 begin
   if not v_is_privileged and not v_is_driver then
     raise exception 'Forbidden: Authorized pickup executive or administrator required'
+      using errcode = '42501';
+  end if;
+
+  if not v_is_privileged and (v_caller_uid is null or p_driver_id <> v_caller_uid) then
+    raise exception 'Forbidden: Cannot update booking status on behalf of another executive'
       using errcode = '42501';
   end if;
 
@@ -443,17 +500,27 @@ begin
       using errcode = '42501';
   end if;
 
-  select status into v_current_status
-  from public.bookings
-  where id = p_booking_id
-    and (
-      (v_is_privileged and (assigned_driver_id = p_driver_id or assigned_driver_id is not null))
-      or (not v_is_privileged and assigned_driver_id = auth.uid() and p_driver_id = auth.uid())
-    );
-
+  -- Independently fetch and verify booking ownership & assignment
+  select * into v_booking from public.bookings where id = p_booking_id;
   if not found then
-    raise exception 'Booking not found or not assigned to this driver';
+    raise exception 'Booking not found';
   end if;
+
+  if v_booking.assigned_driver_id is null then
+    raise exception 'Forbidden: Booking has no assigned pickup executive'
+      using errcode = '42501';
+  end if;
+
+  if not v_is_privileged and v_booking.assigned_driver_id <> v_caller_uid then
+    raise exception 'Forbidden: Booking is not assigned to caller'
+      using errcode = '42501';
+  end if;
+
+  if v_is_privileged and p_driver_id is not null and v_booking.assigned_driver_id <> p_driver_id then
+    raise exception 'Booking is not assigned to driver %', p_driver_id;
+  end if;
+
+  v_current_status := v_booking.status;
 
   if v_current_status = 'PICKED_UP' and p_new_status not in ('IN_TRANSIT', 'CANCELLED') then
     raise exception 'Cannot transition from PICKED_UP to %', p_new_status;

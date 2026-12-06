@@ -56,7 +56,7 @@ end;
 $$;
 
 -- =========================================================================
--- TEST 2: Authorized Admin assigns active pickup executive
+-- TEST 2: Authorized Admin registers executive & assigns pickup executive
 -- =========================================================================
 select set_config('request.jwt.claim.sub', 'd0ca0187-87ef-44a6-9761-546340000004', true);
 select set_config('request.jwt.claims', '{"sub":"d0ca0187-87ef-44a6-9761-546340000004","role":"authenticated","app_metadata":{"role":"admin"}}', true);
@@ -64,14 +64,23 @@ select set_config('request.jwt.claims', '{"sub":"d0ca0187-87ef-44a6-9761-5463400
 do $$
 declare
   v_assigned public.bookings;
+  v_exec public.pickup_executives;
 begin
+  v_exec := public.register_pickup_executive(
+    'd0ca0187-87ef-44a6-9761-546340000002',
+    'EMP-D5-001', 'Driver One', '+919876540001', 'BIKE', 'TS09AB1234', 'Hyderabad', 'Telangana'
+  );
+  if not v_exec.is_active then
+    raise exception 'TEST 2a FAILED: Admin executive registration failed';
+  end if;
+
   v_assigned := public.assign_pickup_executive(
     'e0ca0187-87ef-44a6-9761-546340000001',
     'd0ca0187-87ef-44a6-9761-546340000002'
   );
 
   if v_assigned.status != 'PICKUP_ASSIGNED' or v_assigned.assigned_driver_id != 'd0ca0187-87ef-44a6-9761-546340000002' then
-    raise exception 'TEST 2 FAILED: Admin driver assignment failed';
+    raise exception 'TEST 2b FAILED: Admin driver assignment failed';
   end if;
 end;
 $$;
@@ -103,7 +112,7 @@ end;
 $$;
 
 -- =========================================================================
--- TEST 4: Unassigned driver CANNOT inspect parcel
+-- TEST 4: Unassigned driver CANNOT inspect parcel (even with spoofed p_driver_id)
 -- =========================================================================
 do $$
 declare
@@ -115,12 +124,27 @@ begin
       'd0ca0187-87ef-44a6-9761-546340000003',
       2.80, 32.0, 22.0, 16.0, 'REPACKAGED', 510.00, null, 'MINOR_WEAR', 'Attempt by wrong driver'
     );
-  exception when others then
+  exception when insufficient_privilege then
     v_caught := true;
   end;
 
   if not v_caught then
-    raise exception 'TEST 4 FAILED: Unassigned driver inspected parcel';
+    raise exception 'TEST 4a FAILED: Unassigned driver inspected parcel';
+  end if;
+
+  v_caught := false;
+  begin
+    perform public.inspect_parcel_and_pickup(
+      'e0ca0187-87ef-44a6-9761-546340000001',
+      'd0ca0187-87ef-44a6-9761-546340000002',
+      2.80, 32.0, 22.0, 16.0, 'REPACKAGED', 510.00, null, 'MINOR_WEAR', 'Attempt spoofing p_driver_id'
+    );
+  exception when insufficient_privilege then
+    v_caught := true;
+  end;
+
+  if not v_caught then
+    raise exception 'TEST 4b FAILED: Unassigned driver spoofed p_driver_id to inspect parcel';
   end if;
 end;
 $$;
