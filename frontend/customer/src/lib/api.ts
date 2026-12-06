@@ -21,12 +21,22 @@ export async function apiRequest(
 
   const data = await response.json().catch(() => ({}));
 
- if (!response.ok) {
-  const errorMessage = Array.isArray(data.detail)
-    ? data.detail.map((item: any) => item.msg).join(", ")
-    : data.detail || data.message || "Something went wrong";
+  if (response.status === 401) {
+    if (typeof window !== "undefined") {
+      localStorage.removeItem("customer_access_token");
+      window.location.href = "/";
+    }
 
-  throw new Error(errorMessage);
-}
+    throw new Error("Session expired. Please log in again.");
+  }
+
+  if (!response.ok) {
+    const errorMessage = Array.isArray(data.detail)
+      ? data.detail.map((item: any) => item.msg).join(", ")
+      : data.detail || data.message || "Something went wrong";
+
+    throw new Error(errorMessage);
+  }
+
   return data;
 }

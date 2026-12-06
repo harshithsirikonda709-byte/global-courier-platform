@@ -14,15 +14,30 @@ export default function NewBookingPage() {
   const [checkingAuth, setCheckingAuth] = useState(true);
 
   useEffect(() => {
+  const checkAuthentication = async () => {
     const token = localStorage.getItem('customer_access_token');
 
     if (!token) {
-      router.replace('/');
-    } else {
-      setCheckingAuth(false);
+      window.location.replace('/');
+      return;
     }
-  }, [router]);
 
+    try {
+      await apiRequest('/customers/me', {}, token);
+      setCheckingAuth(false);
+    } catch (error) {
+      localStorage.removeItem('customer_access_token');
+      window.location.replace('/');
+    }
+  };
+
+  checkAuthentication();
+}, []);
+  const [today, setToday] = useState('');
+
+  useEffect(() => {
+    setToday(new Date().toLocaleDateString('en-CA'));
+  }, []);
   async function handleSubmit(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
 
@@ -195,8 +210,6 @@ export default function NewBookingPage() {
     'w-full rounded-lg border border-gray-300 px-4 py-3 text-gray-800 outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-100';
 
   const labelClass = 'mb-2 block text-sm font-medium text-gray-700';
-
-  const today = new Date().toLocaleDateString('en-CA');
 
   if (checkingAuth) {
     return (

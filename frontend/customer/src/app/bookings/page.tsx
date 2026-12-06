@@ -38,8 +38,7 @@ export default function BookingsPage() {
     const token = localStorage.getItem('customer_access_token');
 
     if (!token) {
-      setMessage('Please log in first.');
-      setLoading(false);
+      window.location.href = '/';
       return;
     }
 
@@ -75,7 +74,7 @@ export default function BookingsPage() {
     const token = localStorage.getItem('customer_access_token');
 
     if (!token) {
-      setMessage('Please log in first.');
+      window.location.href = '/';
       return;
     }
 
@@ -111,7 +110,6 @@ export default function BookingsPage() {
   return (
     <main className="min-h-screen bg-slate-100 p-6">
       <div className="mx-auto max-w-5xl">
-
         <div className="mb-6 rounded-2xl bg-[#0B1F3A] p-6 text-white">
           <h1 className="text-3xl font-bold">My Bookings</h1>
           <p className="mt-2 text-slate-200">
@@ -219,17 +217,26 @@ export default function BookingsPage() {
                     </p>
                   </div>
 
-                  {booking.status.toUpperCase() === 'PENDING_PICKUP' && (
-                    <button
-                      onClick={() => cancelBooking(booking.id)}
-                      disabled={cancellingId === booking.id}
-                      className="rounded-lg bg-red-600 px-5 py-2 font-semibold text-white hover:bg-red-700 disabled:opacity-50"
+                  <div className="flex flex-wrap gap-3">
+                    <a
+                      href={`/tracking/${booking.id}`}
+                      className="rounded-lg bg-blue-600 px-5 py-2 font-semibold text-white hover:bg-blue-700"
                     >
-                      {cancellingId === booking.id
-                        ? 'Cancelling...'
-                        : 'Cancel Booking'}
-                    </button>
-                  )}
+                      Track Details
+                    </a>
+
+                    {booking.status.toUpperCase() === 'PENDING_PICKUP' && (
+                      <button
+                        onClick={() => cancelBooking(booking.id)}
+                        disabled={cancellingId === booking.id}
+                        className="rounded-lg bg-red-600 px-5 py-2 font-semibold text-white hover:bg-red-700 disabled:opacity-50"
+                      >
+                        {cancellingId === booking.id
+                          ? 'Cancelling...'
+                          : 'Cancel Booking'}
+                      </button>
+                    )}
+                  </div>
                 </div>
               </div>
             ))}
@@ -242,7 +249,6 @@ export default function BookingsPage() {
         >
           Back to Dashboard
         </a>
-
       </div>
     </main>
   );
