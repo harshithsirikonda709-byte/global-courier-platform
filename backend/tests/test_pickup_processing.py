@@ -47,6 +47,20 @@ class PickupProcessingTests(unittest.IsolatedAsyncioTestCase):
         self.customer_id = str(uuid4())
         self.booking_id = str(uuid4())
 
+        self.active_exec_row = {
+            "user_id": self.driver_id,
+            "employee_code": "EMP-101",
+            "full_name": "Ravi Kumar",
+            "phone": "+919876543210",
+            "vehicle_type": "SCOOTER",
+            "vehicle_number": "TS09XY9999",
+            "service_city": "Hyderabad",
+            "service_state": "Telangana",
+            "is_active": True,
+            "created_at": "2026-11-30T10:00:00Z",
+            "updated_at": "2026-11-30T10:00:00Z",
+        }
+
         self.admin_token = jwt.encode(
             {"sub": self.admin_id, "aud": "authenticated", "exp": int(time.time()) + 300, "iss": "https://test.example/auth/v1", "app_metadata": {"role": "admin"}},
             self.settings.supabase_jwt_secret,
@@ -168,7 +182,7 @@ class PickupProcessingTests(unittest.IsolatedAsyncioTestCase):
     # =========================================================================
     async def test_driver_list_assigned_bookings(self):
         assigned_row = {**self.base_booking_row, "status": "PICKUP_ASSIGNED", "assigned_driver_id": self.driver_id}
-        self.request.return_value = [assigned_row]
+        self.request.side_effect = [[self.active_exec_row], [assigned_row]]
 
         response = await self.client.get("/api/v1/driver/bookings", headers=self.driver_headers)
         self.assertEqual(response.status_code, 200)
@@ -198,9 +212,10 @@ class PickupProcessingTests(unittest.IsolatedAsyncioTestCase):
             "packaging_status": "REPACKAGED",
             "final_price": 530.0,
         }
-        # 1. get_booking_admin -> assigned_row
-        # 2. inspect_parcel_and_pickup RPC -> inspected_row
-        self.request.side_effect = [[assigned_row], inspected_row]
+        # 1. get_executive_profile -> active_exec_row
+        # 2. get_booking_admin -> assigned_row
+        # 3. inspect_parcel_and_pickup RPC -> inspected_row
+        self.request.side_effect = [[self.active_exec_row], [assigned_row], inspected_row]
 
         payload = {
             "actual_weight_kg": 2.8,
@@ -229,7 +244,7 @@ class PickupProcessingTests(unittest.IsolatedAsyncioTestCase):
             "status": "PICKUP_ASSIGNED",
             "assigned_driver_id": self.other_driver_id,
         }
-        self.request.return_value = [other_driver_booking]
+        self.request.side_effect = [[self.active_exec_row], [other_driver_booking]]
 
         payload = {
             "actual_weight_kg": 2.8,
@@ -254,7 +269,7 @@ class PickupProcessingTests(unittest.IsolatedAsyncioTestCase):
             "assigned_driver_id": self.driver_id,
         }
         in_transit_row = {**picked_up_row, "status": "IN_TRANSIT"}
-        self.request.side_effect = [[picked_up_row], in_transit_row]
+        self.request.side_effect = [[self.active_exec_row], [picked_up_row], in_transit_row]
 
         response = await self.client.patch(
             f"/api/v1/driver/bookings/{self.booking_id}/status",
@@ -271,7 +286,7 @@ class PickupProcessingTests(unittest.IsolatedAsyncioTestCase):
             "status": "PICKED_UP",
             "assigned_driver_id": self.driver_id,
         }
-        self.request.return_value = [picked_up_row]
+        self.request.side_effect = [[self.active_exec_row], [picked_up_row]]
 
         response = await self.client.patch(
             f"/api/v1/driver/bookings/{self.booking_id}/status",
@@ -388,7 +403,9 @@ class PickupProcessingTests(unittest.IsolatedAsyncioTestCase):
             "status": "PICKED_UP",
             "assigned_driver_id": self.driver_id,
         }
-        self.request.side_effect = [[exec_row], [assigned_row], [inspection_row]]
+        # 1. GET /profile -> get_executive_profile (exec_row)
+        # 2. GET /inspections -> get_executive_profile (exec_row), get_booking_admin ([assigned_row]), list_parcel_inspections ([inspection_row])
+        self.request.side_effect = [[exec_row], [exec_row], [assigned_row], [inspection_row]]
 
         prof_res = await self.client.get("/api/v1/driver/profile", headers=self.driver_headers)
         self.assertEqual(prof_res.status_code, 200)
@@ -404,6 +421,7 @@ class PickupProcessingTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_driver_cannot_cancel_post_pickup_booking(self):
         """Non-admin pickup executives cannot cancel post-pickup bookings."""
+        self.request.return_value = [self.active_exec_row]
         res = await self.client.patch(
             f"/api/v1/driver/bookings/{self.booking_id}/status",
             headers=self.driver_headers,
@@ -431,19 +449,13 @@ class PickupProcessingTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_driver_update_executive_profile_success(self):
         updated_exec = {
-            "user_id": self.driver_id,
-            "employee_code": "EMP-101",
-            "full_name": "Ravi Kumar",
+            **self.active_exec_row,
             "phone": "+919876543299",
             "vehicle_type": "VAN",
             "vehicle_number": "TS09VAN001",
-            "service_city": "Hyderabad",
-            "service_state": "Telangana",
-            "is_active": True,
-            "created_at": "2026-11-30T10:00:00Z",
             "updated_at": "2026-12-01T10:00:00Z",
         }
-        self.request.return_value = [updated_exec]
+        self.request.side_effect = [[self.active_exec_row], [updated_exec]]
 
         res = await self.client.put(
             "/api/v1/driver/profile",
@@ -453,6 +465,38 @@ class PickupProcessingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(res.status_code, 200)
         self.assertEqual(res.json()["vehicle_type"], "VAN")
         self.assertEqual(res.json()["phone"], "+919876543299")
+
+    async def test_deactivated_executive_rejected_across_driver_endpoints(self):
+        """Deactivated executives (is_active=False) are rejected with 403 Forbidden even with valid driver JWT."""
+        inactive_exec = {**self.active_exec_row, "is_active": False}
+        self.request.return_value = [inactive_exec]
+
+        res_list = await self.client.get("/api/v1/driver/bookings", headers=self.driver_headers)
+        self.assertEqual(res_list.status_code, 403)
+        self.assertIn("inactive or unregistered", res_list.json()["detail"])
+
+        res_inspect = await self.client.post(
+            f"/api/v1/driver/bookings/{self.booking_id}/inspect",
+            headers=self.driver_headers,
+            json={
+                "actual_weight_kg": 2.0,
+                "actual_length_cm": 20.0,
+                "actual_width_cm": 15.0,
+                "actual_height_cm": 10.0,
+                "packaging_status": "ORIGINAL",
+            },
+        )
+        self.assertEqual(res_inspect.status_code, 403)
+
+        res_status = await self.client.patch(
+            f"/api/v1/driver/bookings/{self.booking_id}/status",
+            headers=self.driver_headers,
+            json={"status": "IN_TRANSIT"},
+        )
+        self.assertEqual(res_status.status_code, 403)
+
+        res_profile = await self.client.get("/api/v1/driver/profile", headers=self.driver_headers)
+        self.assertEqual(res_profile.status_code, 403)
 
 
 if __name__ == "__main__":

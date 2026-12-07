@@ -179,8 +179,26 @@ begin
   where booking_id = 'e0ca0187-87ef-44a6-9761-546340000001';
 
   if v_audit_count <> 1 then
-    raise exception 'TEST 5 FAILED: Expected 1 audit row in parcel_inspections, found %', v_audit_count;
+    raise exception 'TEST 5a FAILED: Expected 1 audit row in parcel_inspections, found %', v_audit_count;
   end if;
+
+  -- 5b. Concurrent/duplicate inspection on already PICKED_UP booking MUST fail (no duplicate inspection rows)
+  begin
+    perform public.inspect_parcel_and_pickup(
+      'e0ca0187-87ef-44a6-9761-546340000001',
+      'd0ca0187-87ef-44a6-9761-546340000002',
+      2.90, 32.0, 22.0, 16.0, 'REPACKAGED', 520.00, null, 'INTACT', 'Duplicate inspection attempt'
+    );
+    raise exception 'TEST 5b FAILED: Duplicate parcel inspection succeeded on PICKED_UP booking';
+  exception when others then
+    -- Ensure still exactly 1 audit record
+    select count(*) into v_audit_count
+    from public.parcel_inspections
+    where booking_id = 'e0ca0187-87ef-44a6-9761-546340000001';
+    if v_audit_count <> 1 then
+      raise exception 'TEST 5b FAILED: Duplicate inspection created extra row (% rows)', v_audit_count;
+    end if;
+  end;
 end;
 $$;
 

@@ -140,7 +140,7 @@ create table if not exists public.parcel_inspections (
   created_at timestamptz not null default now()
 );
 
-create index if not exists idx_parcel_inspections_booking_id on public.parcel_inspections(booking_id);
+create unique index if not exists uq_parcel_inspections_booking_id on public.parcel_inspections(booking_id);
 create index if not exists idx_parcel_inspections_inspector_id on public.parcel_inspections(inspector_id);
 
 alter table public.parcel_inspections enable row level security;
@@ -300,7 +300,7 @@ begin
 end;
 $$;
 
--- Hardened assign_pickup_executive: verifies caller via trusted JWT claims AND executive is active
+-- Hardened assign_pickup_executive: verifies caller via trusted JWT claims, locks row FOR UPDATE, and verifies executive is active
 create or replace function public.assign_pickup_executive(
   p_booking_id uuid,
   p_driver_id uuid
@@ -325,16 +325,29 @@ begin
     raise exception 'Target user is not an active pickup executive';
   end if;
 
+  select * into v_booking
+  from public.bookings
+  where id = p_booking_id
+  for update;
+
+  if not found then
+    raise exception 'Booking not found';
+  end if;
+
+  if v_booking.status not in ('PENDING_PICKUP', 'PICKUP_ASSIGNED') then
+    raise exception 'Booking cannot be assigned in status %', v_booking.status;
+  end if;
+
   update public.bookings
   set assigned_driver_id = p_driver_id,
       status = 'PICKUP_ASSIGNED',
       updated_at = now()
   where id = p_booking_id
-    and status in ('PENDING_PICKUP', 'PICKUP_ASSIGNED')
+    and status = v_booking.status
   returning * into v_booking;
 
   if not found then
-    raise exception 'Booking not found or cannot be assigned in its current status';
+    raise exception 'Concurrent update detected: Booking status changed during assignment';
   end if;
 
   return v_booking;
@@ -392,8 +405,11 @@ begin
     raise exception 'Final price cannot be negative';
   end if;
 
-  -- Independently fetch and verify booking ownership & assignment
-  select * into v_booking from public.bookings where id = p_booking_id;
+  -- Lock booking row FOR UPDATE to prevent concurrent inspection races under READ COMMITTED
+  select * into v_booking
+  from public.bookings
+  where id = p_booking_id
+  for update;
   if not found then
     raise exception 'Booking not found';
   end if;
@@ -429,7 +445,12 @@ begin
       status = 'PICKED_UP',
       updated_at = now()
   where id = p_booking_id
+    and status = 'PICKUP_ASSIGNED'
   returning * into v_booking;
+
+  if not found then
+    raise exception 'Concurrent update detected: Booking is no longer in PICKUP_ASSIGNED status';
+  end if;
 
   insert into public.parcel_inspections (
     booking_id,
@@ -500,8 +521,11 @@ begin
       using errcode = '42501';
   end if;
 
-  -- Independently fetch and verify booking ownership & assignment
-  select * into v_booking from public.bookings where id = p_booking_id;
+  -- Lock booking row FOR UPDATE so concurrent workflow updates serialize cleanly
+  select * into v_booking
+  from public.bookings
+  where id = p_booking_id
+  for update;
   if not found then
     raise exception 'Booking not found';
   end if;
@@ -538,7 +562,12 @@ begin
   set status = p_new_status,
       updated_at = now()
   where id = p_booking_id
+    and status = v_current_status
   returning * into v_booking;
+
+  if not found then
+    raise exception 'Concurrent update detected: Booking status changed from %', v_current_status;
+  end if;
 
   return v_booking;
 end;

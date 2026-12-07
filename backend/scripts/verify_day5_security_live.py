@@ -215,6 +215,45 @@ async def run_live_security_checks():
         )
         print("[PASS] 6. Customer A cancelled eligible PENDING_PICKUP booking via cancel_customer_booking RPC")
 
+        # 7. FastAPI endpoint authorization check against live staging JWTs
+        from app.main import app
+
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver") as api_client:
+            api_headers_a = {"Authorization": f"Bearer {token_a}"}
+            r_admin = await api_client.post(
+                f"/api/v1/admin/bookings/{booking_id}/assign",
+                headers=api_headers_a,
+                json={"driver_id": uid_a},
+            )
+            assert r_admin.status_code == 403, f"Expected 403 for customer calling admin assign, got {r_admin.status_code}"
+
+            r_driver = await api_client.get("/api/v1/driver/bookings", headers=api_headers_a)
+            assert r_driver.status_code == 403, f"Expected 403 for customer calling driver bookings, got {r_driver.status_code}"
+            print("[PASS] 7. FastAPI staging API rejected Customer A on /admin/bookings/*/assign and /driver/bookings (403)")
+
+            # Optional: If staging executive test credentials are supplied in env, verify unassigned & deactivated rejection
+            unassigned_email = os.getenv("STAGING_UNASSIGNED_EXEC_EMAIL")
+            unassigned_pass = os.getenv("STAGING_UNASSIGNED_EXEC_PASSWORD")
+            if unassigned_email and unassigned_pass:
+                tok_u, _ = await register_or_login(client, base_url, base_headers, unassigned_email, unassigned_pass, "Unassigned Exec")
+                assert tok_u, "Failed to sign in STAGING_UNASSIGNED_EXEC_EMAIL"
+                r_unassigned = await api_client.post(
+                    f"/api/v1/driver/bookings/{booking_id}/inspect",
+                    headers={"Authorization": f"Bearer {tok_u}"},
+                    json={"actual_weight_kg": 2.0, "actual_length_cm": 20, "actual_width_cm": 15, "actual_height_cm": 10, "packaging_status": "ORIGINAL"},
+                )
+                assert r_unassigned.status_code in (403, 404), f"Expected 403/404 for unassigned exec, got {r_unassigned.status_code}"
+                print(f"[PASS] 7b. Staging API rejected unassigned executive inspect ({r_unassigned.status_code})")
+
+            deactivated_email = os.getenv("STAGING_DEACTIVATED_EXEC_EMAIL")
+            deactivated_pass = os.getenv("STAGING_DEACTIVATED_EXEC_PASSWORD")
+            if deactivated_email and deactivated_pass:
+                tok_d, _ = await register_or_login(client, base_url, base_headers, deactivated_email, deactivated_pass, "Deactivated Exec")
+                assert tok_d, "Failed to sign in STAGING_DEACTIVATED_EXEC_EMAIL"
+                r_deactivated = await api_client.get("/api/v1/driver/bookings", headers={"Authorization": f"Bearer {tok_d}"})
+                assert r_deactivated.status_code == 403, f"Expected 403 for deactivated exec, got {r_deactivated.status_code}"
+                print("[PASS] 7c. Staging API rejected deactivated executive (403)")
+
     print("=" * 70)
     print("ALL LIVE SUPABASE SECURITY CHECKS PASSED!")
     print("=" * 70)

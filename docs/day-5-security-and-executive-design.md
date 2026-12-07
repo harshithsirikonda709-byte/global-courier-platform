@@ -78,11 +78,11 @@ Records an immutable audit trail each time a parcel is physically inspected at p
 - `inspection_notes` (`text`)
 - `calculated_final_price` (`numeric(10,2) >= 0`)
 - `inspected_at`, `created_at` (`timestamptz`)
-- **RLS:** `INSERT`/`UPDATE`/`DELETE` revoked from `authenticated` customers; written atomically only by `inspect_parcel_and_pickup` RPC. Customers can read inspection records only for their own bookings; executives can read records for assigned bookings.
+- **RLS & Concurrency:** `INSERT`/`UPDATE`/`DELETE` revoked from `authenticated` customers; written atomically only by `inspect_parcel_and_pickup` RPC. Enforces a unique index (`uq_parcel_inspections_booking_id`) on `booking_id` plus `SELECT ... FOR UPDATE` row locking and conditional status updates (`WHERE status = ...`) across `assign_pickup_executive`, `inspect_parcel_and_pickup`, and `update_booking_workflow_status` to prevent stale-status races and duplicate inspection records. Customers can read inspection records only for their own bookings; active executives can read records for assigned bookings.
 
 ### Implemented Inspection Endpoints
 | Method | Endpoint | Authorization | Purpose |
 |---|---|---|---|
-| `POST` | `/api/v1/driver/bookings/{id}/inspect` | Executive (assigned) / Admin | Validates measurements, packaging condition & status, computes `final_price`, transitions booking to `PICKED_UP`, and logs row in `parcel_inspections`. |
-| `GET` | `/api/v1/driver/bookings/{id}/inspections` | Executive (assigned) / Admin | View inspection history for an assigned booking. |
+| `POST` | `/api/v1/driver/bookings/{id}/inspect` | Active Executive (assigned) / Admin | Validates measurements, packaging condition & status, computes `final_price`, transitions booking to `PICKED_UP`, and logs row in `parcel_inspections`. |
+| `GET` | `/api/v1/driver/bookings/{id}/inspections` | Active Executive (assigned) / Admin | View inspection history for an assigned booking. |
 | `GET` | `/api/v1/admin/bookings/{id}/inspections` | Admin | View inspection history for any booking. |

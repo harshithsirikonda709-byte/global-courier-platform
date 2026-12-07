@@ -124,7 +124,7 @@ begin
     raise exception 'Final price cannot be negative';
   end if;
 
-  select * into v_booking from public.bookings where id = p_booking_id;
+  select * into v_booking from public.bookings where id = p_booking_id for update;
   if not found then
     raise exception 'Booking not found';
   end if;
@@ -153,7 +153,12 @@ begin
       status = 'PICKED_UP',
       updated_at = now()
   where id = p_booking_id
+    and status = 'PICKUP_ASSIGNED'
   returning * into v_booking;
+
+  if not found then
+    raise exception 'Concurrent update detected: Booking is no longer in PICKUP_ASSIGNED status';
+  end if;
 
   return v_booking;
 end;
@@ -189,7 +194,7 @@ begin
       using errcode = '42501';
   end if;
 
-  select * into v_booking from public.bookings where id = p_booking_id;
+  select * into v_booking from public.bookings where id = p_booking_id for update;
   if not found then
     raise exception 'Booking not found';
   end if;
@@ -231,7 +236,12 @@ begin
   set status = p_new_status,
       updated_at = now()
   where id = p_booking_id
+    and status = v_current_status
   returning * into v_booking;
+
+  if not found then
+    raise exception 'Concurrent update detected: Booking status changed from %', v_current_status;
+  end if;
 
   return v_booking;
 end;
