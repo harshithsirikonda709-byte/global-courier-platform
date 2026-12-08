@@ -1,3 +1,4 @@
+import asyncio
 import time
 import unittest
 from unittest.mock import AsyncMock, patch
@@ -465,6 +466,56 @@ class PickupProcessingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(res.status_code, 200)
         self.assertEqual(res.json()["vehicle_type"], "VAN")
         self.assertEqual(res.json()["phone"], "+919876543299")
+
+    async def test_concurrent_inspect_and_status_requests_serialize_cleanly(self):
+        """Simultaneous inspection calls only allow one winner when DB rejects the racing request."""
+        from app.services.supabase import SupabaseError
+
+        assigned_row = {
+            **self.base_booking_row,
+            "status": "PICKUP_ASSIGNED",
+            "assigned_driver_id": self.driver_id,
+        }
+        inspected_row = {
+            **assigned_row,
+            "status": "PICKED_UP",
+            "actual_weight_kg": 2.8,
+            "actual_length_cm": 36.0,
+            "actual_width_cm": 26.0,
+            "actual_height_cm": 12.0,
+            "packaging_status": "ORIGINAL",
+            "packaging_condition": "INTACT",
+            "final_price": 450.0,
+        }
+        inspect_rpc_calls = 0
+
+        async def concurrent_request(method, path, body=None, access_token=None, extra_headers=None):
+            nonlocal inspect_rpc_calls
+            if path.startswith("/rest/v1/pickup_executives"):
+                return [self.active_exec_row]
+            if path.startswith("/rest/v1/bookings"):
+                return [assigned_row]
+            if path == "/rest/v1/rpc/inspect_parcel_and_pickup":
+                inspect_rpc_calls += 1
+                if inspect_rpc_calls == 1:
+                    return inspected_row
+                raise SupabaseError("Concurrent update detected: Booking is no longer in PICKUP_ASSIGNED status")
+            raise AssertionError(f"Unexpected path: {path}")
+
+        self.request.side_effect = concurrent_request
+
+        payload = {
+            "actual_weight_kg": 2.8,
+            "actual_length_cm": 36.0,
+            "actual_width_cm": 26.0,
+            "actual_height_cm": 12.0,
+            "packaging_status": "ORIGINAL",
+        }
+        r1, r2 = await asyncio.gather(
+            self.client.post(f"/api/v1/driver/bookings/{self.booking_id}/inspect", headers=self.driver_headers, json=payload),
+            self.client.post(f"/api/v1/driver/bookings/{self.booking_id}/inspect", headers=self.driver_headers, json=payload),
+        )
+        self.assertEqual(sorted([r1.status_code, r2.status_code]), [200, 502])
 
     async def test_deactivated_executive_rejected_across_driver_endpoints(self):
         """Deactivated executives (is_active=False) are rejected with 403 Forbidden even with valid driver JWT."""

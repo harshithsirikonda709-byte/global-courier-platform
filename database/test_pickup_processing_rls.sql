@@ -159,6 +159,7 @@ do $$
 declare
   v_inspected public.bookings;
   v_audit_count integer;
+  v_dup_rejected boolean := false;
 begin
   v_inspected := public.inspect_parcel_and_pickup(
     'e0ca0187-87ef-44a6-9761-546340000001',
@@ -182,23 +183,28 @@ begin
     raise exception 'TEST 5a FAILED: Expected 1 audit row in parcel_inspections, found %', v_audit_count;
   end if;
 
-  -- 5b. Concurrent/duplicate inspection on already PICKED_UP booking MUST fail (no duplicate inspection rows)
+  -- 5b. Duplicate inspection on already PICKED_UP booking MUST fail (boolean flag outside WHEN OTHERS)
   begin
     perform public.inspect_parcel_and_pickup(
       'e0ca0187-87ef-44a6-9761-546340000001',
       'd0ca0187-87ef-44a6-9761-546340000002',
       2.90, 32.0, 22.0, 16.0, 'REPACKAGED', 520.00, null, 'INTACT', 'Duplicate inspection attempt'
     );
-    raise exception 'TEST 5b FAILED: Duplicate parcel inspection succeeded on PICKED_UP booking';
   exception when others then
-    -- Ensure still exactly 1 audit record
-    select count(*) into v_audit_count
-    from public.parcel_inspections
-    where booking_id = 'e0ca0187-87ef-44a6-9761-546340000001';
-    if v_audit_count <> 1 then
-      raise exception 'TEST 5b FAILED: Duplicate inspection created extra row (% rows)', v_audit_count;
-    end if;
+    v_dup_rejected := true;
   end;
+
+  if not v_dup_rejected then
+    raise exception 'TEST 5b FAILED: Duplicate parcel inspection succeeded on PICKED_UP booking';
+  end if;
+
+  -- Independently verify that exactly 1 inspection record remains
+  select count(*) into v_audit_count
+  from public.parcel_inspections
+  where booking_id = 'e0ca0187-87ef-44a6-9761-546340000001';
+  if v_audit_count <> 1 then
+    raise exception 'TEST 5b FAILED: Expected exactly 1 inspection row, found %', v_audit_count;
+  end if;
 end;
 $$;
 
