@@ -105,6 +105,14 @@ class AuthProfileTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(response.status_code, 422)
 
+    async def test_register_rejects_alphabets_in_phone(self):
+        for bad_phone in ("abcdefg", "98765abcde", "123", "++919876543210"):
+            response = await self.client.post(
+                "/api/v1/auth/register",
+                json={**self.login_payload, "full_name": "Customer A", "phone": bad_phone},
+            )
+            self.assertEqual(response.status_code, 422)
+
     async def test_register_unexpected_payload_error(self):
         data = {**self.login_payload, "full_name": "Customer A"}
 

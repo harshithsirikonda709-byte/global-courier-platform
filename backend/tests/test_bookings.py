@@ -155,6 +155,14 @@ class BookingTests(unittest.IsolatedAsyncioTestCase):
         response = await self.client.post("/api/v1/bookings", headers=self.headers_a, json=bad_payload)
         self.assertEqual(response.status_code, 422)
 
+    async def test_create_booking_rejects_alphabets_in_phone(self):
+        bad_payload = {
+            **self.create_payload,
+            "pickup": {**self.create_payload["pickup"], "phone": "abc9876543"},
+        }
+        response = await self.client.post("/api/v1/bookings", headers=self.headers_a, json=bad_payload)
+        self.assertEqual(response.status_code, 422)
+
     async def test_list_my_bookings_success(self):
         self.request.return_value = [self.db_booking_row]
         response = await self.client.get("/api/v1/bookings", headers=self.headers_a)

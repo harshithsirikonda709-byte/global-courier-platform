@@ -85,29 +85,25 @@ async def current_user_id(claims: dict = Depends(current_user_claims)) -> str:
     return str(claims["sub"])
 
 
-def get_user_role(claims: dict, request: Request) -> str:
-    dev_role = request.headers.get("X-User-Role")
-    if dev_role:
-        return dev_role.lower()
-
+def get_user_role(claims: dict) -> str:
+    """Resolve user role strictly from trusted JWT claims (never headers or editable user_metadata)."""
     if claims.get("role") in ("admin", "service_role"):
         return "admin"
-    if claims.get("app_metadata", {}).get("role"):
-        return str(claims["app_metadata"]["role"]).lower()
-    if claims.get("user_metadata", {}).get("role"):
-        return str(claims["user_metadata"]["role"]).lower()
+    app_metadata = claims.get("app_metadata")
+    if isinstance(app_metadata, dict) and app_metadata.get("role"):
+        return str(app_metadata["role"]).lower()
     return "customer"
 
 
-async def require_admin(request: Request, claims: dict = Depends(current_user_claims)) -> dict:
-    role = get_user_role(claims, request)
+async def require_admin(claims: dict = Depends(current_user_claims)) -> dict:
+    role = get_user_role(claims)
     if role not in ("admin", "service_role"):
         raise HTTPException(status_code=403, detail="Forbidden: Admin access required")
     return claims
 
 
-async def require_driver(request: Request, claims: dict = Depends(current_user_claims)) -> dict:
-    role = get_user_role(claims, request)
+async def require_driver(claims: dict = Depends(current_user_claims)) -> dict:
+    role = get_user_role(claims)
     if role not in ("driver", "pickup_executive", "admin", "service_role"):
         raise HTTPException(status_code=403, detail="Forbidden: Pickup executive access required")
     return claims
