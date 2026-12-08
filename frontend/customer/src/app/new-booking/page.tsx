@@ -109,13 +109,15 @@ export default function NewBookingPage() {
       return;
     }
 
-    // Receiver state validation (required by FastAPI schema)
+    // Receiver state validation (matches FastAPI schema)
     const receiverState = String(
       formData.get('receiver_state') || ''
     ).trim();
 
-    if (!receiverState) {
-      setError('Please enter the receiver state or province.');
+    if (receiverState.length < 2 || receiverState.length > 100) {
+      setError(
+        'Receiver state or province must contain between 2 and 100 characters.'
+      );
       return;
     }
 
