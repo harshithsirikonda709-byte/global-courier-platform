@@ -58,30 +58,28 @@ const INITIAL_FORM_STATE: CourierBookingFormData = {
 export default function BookingSection({
   preselectedCategory,
 }: BookingSectionProps) {
-  const [formData, setFormData] =
-    useState<CourierBookingFormData>(INITIAL_FORM_STATE);
+   const [formData, setFormData] = useState<CourierBookingFormData>({
+    ...INITIAL_FORM_STATE,
+    parcelCategory: preselectedCategory || '',
+  });
+
   const [errors, setErrors] = useState<BookingFormErrors>({});
   const [validatedPayload, setValidatedPayload] =
     useState<BookingCreatePayload | null>(null);
   const [minDate, setMinDate] = useState<string>('');
 
   useEffect(() => {
-    const today = new Date();
-    const yyyy = today.getFullYear();
-    const mm = String(today.getMonth() + 1).padStart(2, '0');
-    const dd = String(today.getDate()).padStart(2, '0');
-    setMinDate(`${yyyy}-${mm}-${dd}`);
-  }, []);
+    const timer = window.setTimeout(() => {
+      const today = new Date();
+      const yyyy = today.getFullYear();
+      const mm = String(today.getMonth() + 1).padStart(2, '0');
+      const dd = String(today.getDate()).padStart(2, '0');
 
-  useEffect(() => {
-    if (preselectedCategory) {
-      setFormData((prev) => ({
-        ...prev,
-        parcelCategory: preselectedCategory,
-      }));
-      setErrors((prev) => ({ ...prev, parcelCategory: undefined }));
-    }
-  }, [preselectedCategory]);
+      setMinDate(`${yyyy}-${mm}-${dd}`);
+    }, 0);
+
+    return () => window.clearTimeout(timer);
+  }, []);
 
   const handleChange = (
     e: React.ChangeEvent<
@@ -126,11 +124,14 @@ export default function BookingSection({
     setValidatedPayload(payload);
   };
 
-  const handleReset = () => {
-    setFormData(INITIAL_FORM_STATE);
-    setErrors({});
-    setValidatedPayload(null);
-  };
+    const handleReset = () => {
+      setFormData({
+        ...INITIAL_FORM_STATE,
+        parcelCategory: preselectedCategory || '',
+      });
+      setErrors({});
+      setValidatedPayload(null);
+    };
 
   const selectedCountryInfo = DESTINATION_COUNTRIES.find(
     (c) => c.name === formData.destinationCountry

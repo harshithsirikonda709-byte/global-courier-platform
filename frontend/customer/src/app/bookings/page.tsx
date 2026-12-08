@@ -1,6 +1,8 @@
 'use client';
 
 import React, { useEffect, useState } from 'react';
+import Link from 'next/link';
+import { useRouter } from 'next/navigation';
 import { apiRequest } from '@/lib/api';
 
 interface Booking {
@@ -29,6 +31,8 @@ interface BookingListResponse {
 }
 
 export default function BookingsPage() {
+  const router = useRouter();
+
   const [bookings, setBookings] = useState<Booking[]>([]);
   const [loading, setLoading] = useState(true);
   const [message, setMessage] = useState('');
@@ -38,7 +42,7 @@ export default function BookingsPage() {
     const token = localStorage.getItem('customer_access_token');
 
     if (!token) {
-      window.location.href = '/';
+      router.replace('/');
       return;
     }
 
@@ -61,8 +65,13 @@ export default function BookingsPage() {
   }
 
   useEffect(() => {
-    loadBookings();
-  }, []);
+  const timer = window.setTimeout(() => {
+    void loadBookings();
+  }, 0);
+
+  return () => window.clearTimeout(timer);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+}, []);
 
   async function cancelBooking(bookingId: string) {
     const confirmed = window.confirm(
@@ -74,7 +83,7 @@ export default function BookingsPage() {
     const token = localStorage.getItem('customer_access_token');
 
     if (!token) {
-      window.location.href = '/';
+      router.replace('/');
       return;
     }
 
@@ -128,7 +137,7 @@ export default function BookingsPage() {
           <button
             onClick={() => {
               setLoading(true);
-              loadBookings();
+              void loadBookings();
             }}
             className="rounded-lg bg-blue-600 px-5 py-2 font-semibold text-white hover:bg-blue-700"
           >
@@ -178,9 +187,7 @@ export default function BookingsPage() {
                     <h3 className="mb-2 font-bold text-slate-800">
                       Pickup Details
                     </h3>
-                    <p className="text-slate-600">
-                      {booking.pickup.name}
-                    </p>
+                    <p className="text-slate-600">{booking.pickup.name}</p>
                     <p className="text-sm text-slate-500">
                       {booking.pickup.address_line_1}
                     </p>
@@ -193,9 +200,7 @@ export default function BookingsPage() {
                     <h3 className="mb-2 font-bold text-slate-800">
                       Receiver Details
                     </h3>
-                    <p className="text-slate-600">
-                      {booking.receiver.name}
-                    </p>
+                    <p className="text-slate-600">{booking.receiver.name}</p>
                     <p className="text-sm text-slate-500">
                       {booking.receiver.address_line_1}
                     </p>
@@ -218,12 +223,13 @@ export default function BookingsPage() {
                   </div>
 
                   <div className="flex flex-wrap gap-3">
-                    <a
-                      href={`/tracking/${booking.id}`}
+                    <button
+                      type="button"
+                      onClick={() => router.push(`/tracking/${booking.id}`)}
                       className="rounded-lg bg-blue-600 px-5 py-2 font-semibold text-white hover:bg-blue-700"
                     >
                       Track Details
-                    </a>
+                    </button>
 
                     {booking.status.toUpperCase() === 'PENDING_PICKUP' && (
                       <button
@@ -243,12 +249,12 @@ export default function BookingsPage() {
           </div>
         )}
 
-        <a
+        <Link
           href="/dashboard"
           className="mt-6 inline-block text-blue-600 underline"
         >
           Back to Dashboard
-        </a>
+        </Link>
       </div>
     </main>
   );

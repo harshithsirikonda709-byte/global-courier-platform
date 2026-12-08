@@ -1,6 +1,7 @@
 'use client';
 
 import React, { useState } from 'react';
+import { useRouter } from 'next/navigation';
 import { X, Lock, Mail, AlertCircle, User, Phone } from 'lucide-react';
 import { apiRequest } from '@/lib/api';
 
@@ -13,6 +14,8 @@ export default function AuthReadyModal({
   isOpen,
   onClose,
 }: AuthReadyModalProps) {
+  const router = useRouter();
+
   const [mode, setMode] = useState<'login' | 'register'>('login');
   const [fullName, setFullName] = useState('');
   const [phone, setPhone] = useState('');
@@ -71,7 +74,8 @@ export default function AuthReadyModal({
 
         if (data.access_token) {
           localStorage.setItem('customer_access_token', data.access_token);
-          window.location.href = '/dashboard';
+          onClose();
+          router.replace('/dashboard');
           return;
         }
 
@@ -85,7 +89,9 @@ export default function AuthReadyModal({
           return;
         }
 
-        throw new Error('Registration response did not contain a valid session.');
+        throw new Error(
+          'Registration response did not contain a valid session.'
+        );
       } else {
         const data = await apiRequest('/auth/login', {
           method: 'POST',
@@ -100,11 +106,14 @@ export default function AuthReadyModal({
         }
 
         localStorage.setItem('customer_access_token', data.access_token);
-        window.location.href = '/dashboard';
+        onClose();
+        router.replace('/dashboard');
       }
     } catch (err) {
       setError(
-        err instanceof Error ? err.message : 'Something went wrong. Please try again.'
+        err instanceof Error
+          ? err.message
+          : 'Something went wrong. Please try again.'
       );
     } finally {
       setLoading(false);
@@ -126,7 +135,9 @@ export default function AuthReadyModal({
             </span>
 
             <h3 id="customer-login-title" className="text-lg font-extrabold">
-              {mode === 'login' ? 'Sign In to Global Courier' : 'Create Customer Account'}
+              {mode === 'login'
+                ? 'Sign In to Global Courier'
+                : 'Create Customer Account'}
             </h3>
           </div>
 
@@ -257,7 +268,7 @@ export default function AuthReadyModal({
           <div className="text-center text-sm text-slate-600">
             {mode === 'login' ? (
               <>
-                Don't have an account?{' '}
+                Don&apos;t have an account?{' '}
                 <button
                   type="button"
                   onClick={() => {

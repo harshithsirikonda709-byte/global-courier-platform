@@ -174,12 +174,12 @@ export default function CustomerDashboard() {
 
         <p className="mt-4 text-red-600">{message}</p>
 
-        <a
+        <Link
           href="/"
           className="mt-4 inline-block text-blue-600 underline"
         >
           Return to Home
-        </a>
+        </Link>
       </div>
     );
   }
@@ -381,12 +381,12 @@ export default function CustomerDashboard() {
             {saving ? 'Saving...' : 'Save Profile'}
           </button>
 
-          <a
+          <Link
             href="/"
             className="block text-center text-sm text-blue-600 underline"
           >
             Back to Home
-          </a>
+          </Link>
         </form>
 
       </div>

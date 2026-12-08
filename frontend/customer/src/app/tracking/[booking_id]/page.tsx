@@ -50,6 +50,27 @@ interface Booking {
   special_instructions?: string;
 }
 
+// Detail component is now outside BookingDetailsContent.
+function Detail({
+  label,
+  value,
+}: {
+  label: string;
+  value: string | number | undefined | null;
+}) {
+  return (
+    <div className="mb-3">
+      <p className="text-sm text-slate-500">{label}</p>
+
+      <p className="font-semibold text-slate-800">
+        {value === null || value === undefined || value === ''
+          ? 'Not available'
+          : value}
+      </p>
+    </div>
+  );
+}
+
 function BookingDetailsContent() {
   const params = useParams();
   const router = useRouter();
@@ -113,26 +134,6 @@ function BookingDetailsContent() {
     return Number.isNaN(date.getTime())
       ? value
       : date.toLocaleString();
-  }
-
-  function Detail({
-    label,
-    value,
-  }: {
-    label: string;
-    value: string | number | undefined | null;
-  }) {
-    return (
-      <div className="mb-3">
-        <p className="text-sm text-slate-500">{label}</p>
-
-        <p className="font-semibold text-slate-800">
-          {value === null || value === undefined || value === ''
-            ? 'Not available'
-            : value}
-        </p>
-      </div>
-    );
   }
 
   if (loading) {
