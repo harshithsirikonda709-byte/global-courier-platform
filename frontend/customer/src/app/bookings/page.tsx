@@ -65,13 +65,13 @@ export default function BookingsPage() {
   }
 
   useEffect(() => {
-  const timer = window.setTimeout(() => {
-    void loadBookings();
-  }, 0);
+    const timer = window.setTimeout(() => {
+      void loadBookings();
+    }, 0);
 
-  return () => window.clearTimeout(timer);
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-}, []);
+    return () => window.clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   async function cancelBooking(bookingId: string) {
     const confirmed = window.confirm(
@@ -135,6 +135,7 @@ export default function BookingsPage() {
           </div>
 
           <button
+            type="button"
             onClick={() => {
               setLoading(true);
               void loadBookings();
@@ -225,7 +226,10 @@ export default function BookingsPage() {
                   <div className="flex flex-wrap gap-3">
                     <button
                       type="button"
-                      onClick={() => router.push(`/tracking/${booking.id}`)}
+                      onClick={() => {
+                        // eslint-disable-next-line @next/next/no-location-assign-relative-destination
+                        window.location.assign(`/tracking/${booking.id}`);
+                      }}
                       className="rounded-lg bg-blue-600 px-5 py-2 font-semibold text-white hover:bg-blue-700"
                     >
                       Track Details
@@ -233,6 +237,7 @@ export default function BookingsPage() {
 
                     {booking.status.toUpperCase() === 'PENDING_PICKUP' && (
                       <button
+                        type="button"
                         onClick={() => cancelBooking(booking.id)}
                         disabled={cancellingId === booking.id}
                         className="rounded-lg bg-red-600 px-5 py-2 font-semibold text-white hover:bg-red-700 disabled:opacity-50"
