@@ -48,6 +48,25 @@ function formatDate(iso: string): string {
   }
 }
 
+const PHONE_PATTERN = "^\\+?[0-9\\s\\-()]{7,20}$";
+const PHONE_TITLE = "Enter 7 to 15 digits (optional leading +, no letters)";
+
+function sanitizePhoneInput(value: string): string {
+  const cleaned = value.replace(/[^0-9+\-\s()]/g, "");
+  return cleaned.startsWith("+")
+    ? "+" + cleaned.slice(1).replace(/\+/g, "")
+    : cleaned.replace(/\+/g, "");
+}
+
+function isValidPhone(value: string): boolean {
+  const trimmed = value.trim();
+  if (!/^\+?[0-9\s\-()]+$/.test(trimmed) || trimmed.length > 20) {
+    return false;
+  }
+  const digitCount = (trimmed.match(/[0-9]/g) || []).length;
+  return digitCount >= 7 && digitCount <= 15;
+}
+
 export default function Home() {
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
@@ -217,6 +236,11 @@ export default function Home() {
         "Enter a valid name, email, and password of at least 8 characters.",
         true
       );
+      return;
+    }
+
+    if (phone.trim() && !isValidPhone(phone)) {
+      showMessage(PHONE_TITLE, true);
       return;
     }
 
@@ -440,6 +464,11 @@ export default function Home() {
     e.preventDefault();
     if (!token) return;
     setMessage("");
+    if (profileForm.phone.trim() && !isValidPhone(profileForm.phone)) {
+      showMessage(PHONE_TITLE, true);
+      return;
+    }
+
     setSubmitting(true);
 
     try {
@@ -538,8 +567,11 @@ export default function Home() {
                   </label>
                   <input
                     type="tel"
+                    inputMode="tel"
+                    pattern={PHONE_PATTERN}
+                    title={PHONE_TITLE}
                     value={phone}
-                    onChange={(e) => setPhone(e.target.value)}
+                    onChange={(e) => setPhone(sanitizePhoneInput(e.target.value))}
                     className="w-full rounded-lg border p-3 text-gray-800"
                     placeholder="+919876543210"
                   />
@@ -799,8 +831,14 @@ export default function Home() {
                       <input
                         name="senderPhone"
                         type="tel"
+                        inputMode="tel"
                         required
                         minLength={7}
+                        pattern={PHONE_PATTERN}
+                        title={PHONE_TITLE}
+                        onInput={(e) => {
+                          e.currentTarget.value = sanitizePhoneInput(e.currentTarget.value);
+                        }}
                         defaultValue={profile?.phone || ""}
                         className="w-full rounded-lg border p-3 text-gray-800"
                         placeholder="+919876543210"
@@ -906,8 +944,14 @@ export default function Home() {
                       <input
                         name="receiverPhone"
                         type="tel"
+                        inputMode="tel"
                         required
                         minLength={7}
+                        pattern={PHONE_PATTERN}
+                        title={PHONE_TITLE}
+                        onInput={(e) => {
+                          e.currentTarget.value = sanitizePhoneInput(e.currentTarget.value);
+                        }}
                         className="w-full rounded-lg border p-3 text-gray-800"
                         placeholder="+919876543211"
                       />
@@ -1301,11 +1345,15 @@ export default function Home() {
                         Phone Number
                       </label>
                       <input
+                        type="tel"
+                        inputMode="tel"
+                        pattern={PHONE_PATTERN}
+                        title={PHONE_TITLE}
                         value={profileForm.phone}
                         onChange={(e) =>
                           setProfileForm({
                             ...profileForm,
-                            phone: e.target.value,
+                            phone: sanitizePhoneInput(e.target.value),
                           })
                         }
                         className="w-full rounded-lg border p-3 text-gray-800"

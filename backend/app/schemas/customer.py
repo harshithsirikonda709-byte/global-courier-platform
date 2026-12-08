@@ -2,10 +2,12 @@ from datetime import datetime
 
 from pydantic import BaseModel, Field
 
+from app.schemas.validators import OptionalPhoneNumber
+
 
 class CustomerProfileUpdate(BaseModel):
     full_name: str = Field(min_length=2, max_length=120)
-    phone: str | None = Field(default=None, max_length=20)
+    phone: OptionalPhoneNumber = Field(default=None, description="Optional contact phone number (7-15 digits)")
     address_line_1: str | None = Field(default=None, max_length=200)
     address_line_2: str | None = Field(default=None, max_length=200)
     city: str | None = Field(default=None, max_length=100)
