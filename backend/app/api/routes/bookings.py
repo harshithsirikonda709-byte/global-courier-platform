@@ -4,7 +4,7 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 
-from app.api.deps import bearer_token, current_user_id
+from app.api.deps import bearer_token, current_user_id, validate_uuid
 from app.core.config import get_settings
 from app.schemas.booking import (
     BookingCancelResponse,
@@ -168,11 +168,14 @@ async def get_booking_by_id(
     token: str = Depends(bearer_token),
 ) -> BookingResponse:
     """Retrieve details of a specific booking owned by the authenticated customer."""
+    validate_uuid(booking_id, "booking_id")
     try:
         row = await SupabaseClient(get_settings()).get_booking(token, booking_id, user_id)
         if not row:
             raise HTTPException(status_code=404, detail="Booking not found")
         return to_booking_response(row)
+    except HTTPException:
+        raise
     except SupabaseError as exc:
         raise HTTPException(status_code=502, detail=f"Database query failed: {exc}")
 
@@ -184,8 +187,9 @@ async def cancel_booking(
     token: str = Depends(bearer_token),
 ) -> BookingCancelResponse:
     """Cancel a booking if it is still pending pickup using secure database RPC."""
-    client = SupabaseClient(get_settings())
+    validate_uuid(booking_id, "booking_id")
     try:
+        client = SupabaseClient(get_settings())
         row = await client.get_booking(token, booking_id, user_id)
         if not row:
             raise HTTPException(status_code=404, detail="Booking not found")

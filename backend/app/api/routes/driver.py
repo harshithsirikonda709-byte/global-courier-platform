@@ -2,7 +2,7 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 
-from app.api.deps import bearer_token, current_user_id, get_user_role, require_driver
+from app.api.deps import bearer_token, current_user_id, get_user_role, require_driver, validate_uuid
 from app.api.routes.bookings import to_booking_response
 from app.core.config import get_settings
 from app.schemas.booking import (
@@ -52,8 +52,8 @@ async def list_assigned_bookings(
     driver_claims: dict[str, Any] = Depends(require_driver),
 ) -> BookingListResponse:
     """List all courier bookings assigned to the authenticated active pickup executive."""
-    client = SupabaseClient(get_settings())
     try:
+        client = SupabaseClient(get_settings())
         await _verify_active_executive_or_admin(client, token, driver_id, driver_claims)
         rows = await client.list_driver_bookings(
             token, driver_id, status=status_filter.value if status_filter else None
@@ -79,8 +79,9 @@ async def inspect_parcel(
     Updates actual weight, dimensions, and packaging condition. Automatically calculates
     final price through the pricing engine and transitions status to PICKED_UP.
     """
-    client = SupabaseClient(get_settings())
+    validate_uuid(booking_id, "booking_id")
     try:
+        client = SupabaseClient(get_settings())
         is_admin, _ = await _verify_active_executive_or_admin(client, token, driver_id, driver_claims)
 
         # Retrieve booking to inspect current state, category, and locations
@@ -170,8 +171,9 @@ async def update_delivery_status(
 
     Only administrators can transition post-pickup bookings to CANCELLED.
     """
-    client = SupabaseClient(get_settings())
+    validate_uuid(booking_id, "booking_id")
     try:
+        client = SupabaseClient(get_settings())
         is_admin, _ = await _verify_active_executive_or_admin(client, token, driver_id, driver_claims)
 
         if data.status == BookingStatus.CANCELLED and not is_admin:
@@ -238,8 +240,8 @@ async def get_driver_profile(
     driver_claims: dict[str, Any] = Depends(require_driver),
 ) -> PickupExecutiveResponse:
     """Retrieve the authenticated pickup executive's profile."""
-    client = SupabaseClient(get_settings())
     try:
+        client = SupabaseClient(get_settings())
         is_admin, exec_profile = await _verify_active_executive_or_admin(client, token, driver_id, driver_claims)
         row = await client.get_executive_profile(token, driver_id) if is_admin else exec_profile
         if not row:
@@ -259,8 +261,8 @@ async def update_driver_profile(
     driver_claims: dict[str, Any] = Depends(require_driver),
 ) -> PickupExecutiveResponse:
     """Update permitted contact and vehicle details of the authenticated active pickup executive."""
-    client = SupabaseClient(get_settings())
     try:
+        client = SupabaseClient(get_settings())
         await _verify_active_executive_or_admin(client, token, driver_id, driver_claims)
         row = await client.update_executive_profile(
             token,
@@ -288,8 +290,9 @@ async def get_driver_booking_inspections(
     driver_claims: dict[str, Any] = Depends(require_driver),
 ) -> list[ParcelInspectionRecordResponse]:
     """Retrieve parcel inspection records for a booking assigned to the executive."""
-    client = SupabaseClient(get_settings())
+    validate_uuid(booking_id, "booking_id")
     try:
+        client = SupabaseClient(get_settings())
         is_admin, _ = await _verify_active_executive_or_admin(client, token, driver_id, driver_claims)
         booking = await client.get_booking_admin(token, booking_id)
         if not booking:

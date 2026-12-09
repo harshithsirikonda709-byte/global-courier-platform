@@ -107,3 +107,12 @@ async def require_driver(claims: dict = Depends(current_user_claims)) -> dict:
     if role not in ("driver", "pickup_executive", "admin", "service_role"):
         raise HTTPException(status_code=403, detail="Forbidden: Pickup executive access required")
     return claims
+
+
+def validate_uuid(value: str, field_name: str = "id") -> str:
+    """Validate UUID syntax before interpolating identifiers into PostgREST queries."""
+    try:
+        UUID(value)
+    except (ValueError, TypeError, AttributeError):
+        raise HTTPException(status_code=422, detail=f"Invalid {field_name} format. Must be a valid UUID.")
+    return value

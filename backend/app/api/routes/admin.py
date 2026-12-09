@@ -1,9 +1,8 @@
 from typing import Any
-from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 
-from app.api.deps import bearer_token, require_admin
+from app.api.deps import bearer_token, require_admin, validate_uuid
 from app.api.routes.bookings import to_booking_response
 from app.core.config import get_settings
 from app.schemas.booking import (
@@ -33,6 +32,8 @@ async def list_all_bookings(
 
     Requires administrative authorization.
     """
+    if driver_id is not None:
+        validate_uuid(driver_id, "driver_id")
     try:
         rows = await SupabaseClient(get_settings()).list_all_bookings(
             token,
@@ -55,11 +56,14 @@ async def get_booking_details(
 
     Requires administrative authorization.
     """
+    validate_uuid(booking_id, "booking_id")
     try:
         row = await SupabaseClient(get_settings()).get_booking_admin(token, booking_id)
         if not row:
             raise HTTPException(status_code=404, detail="Booking not found")
         return to_booking_response(row)
+    except HTTPException:
+        raise
     except SupabaseError as exc:
         raise HTTPException(status_code=502, detail=f"Database query failed: {exc}")
 
@@ -76,13 +80,11 @@ async def assign_pickup_executive(
     Transitions booking status from PENDING_PICKUP to PICKUP_ASSIGNED.
     Requires administrative authorization.
     """
-    try:
-        UUID(data.driver_id)
-    except ValueError:
-        raise HTTPException(status_code=422, detail="Invalid driver_id format. Must be a valid UUID.")
+    validate_uuid(booking_id, "booking_id")
+    validate_uuid(data.driver_id, "driver_id")
 
-    client = SupabaseClient(get_settings())
     try:
+        client = SupabaseClient(get_settings())
         # Check that booking exists and is in assignable status
         booking = await client.get_booking_admin(token, booking_id)
         if not booking:
@@ -131,10 +133,7 @@ async def create_pickup_executive(
     _admin: dict[str, Any] = Depends(require_admin),
 ) -> PickupExecutiveResponse:
     """Register a user as an active pickup executive."""
-    try:
-        UUID(data.user_id)
-    except ValueError:
-        raise HTTPException(status_code=422, detail="Invalid user_id format. Must be a valid UUID.")
+    validate_uuid(data.user_id, "user_id")
 
     try:
         row = await SupabaseClient(get_settings()).create_pickup_executive(token, data.model_dump())
@@ -150,6 +149,7 @@ async def get_booking_inspections_admin(
     _admin: dict[str, Any] = Depends(require_admin),
 ) -> list[ParcelInspectionRecordResponse]:
     """Retrieve parcel inspection audit records for any booking."""
+    validate_uuid(booking_id, "booking_id")
     try:
         rows = await SupabaseClient(get_settings()).list_parcel_inspections(token, booking_id)
         return [ParcelInspectionRecordResponse(**row) for row in rows]

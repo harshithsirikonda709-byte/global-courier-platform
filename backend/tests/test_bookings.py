@@ -256,6 +256,14 @@ class BookingTests(unittest.IsolatedAsyncioTestCase):
         response = await self.client.post("/api/v1/bookings", json=self.create_payload)
         self.assertEqual(response.status_code, 401)
 
+    async def test_invalid_booking_uuid_rejected(self):
+        res_get = await self.client.get("/api/v1/bookings/not-a-uuid", headers=self.headers_a)
+        self.assertEqual(res_get.status_code, 422)
+
+        res_cancel = await self.client.post("/api/v1/bookings/bad-id&or=(id.neq.0)/cancel", headers=self.headers_a)
+        self.assertEqual(res_cancel.status_code, 422)
+        self.request.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

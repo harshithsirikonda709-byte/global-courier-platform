@@ -250,6 +250,26 @@ class SupabaseClient:
         async with httpx.AsyncClient(timeout=15) as client:
             response = await client.request(method, f"{self.base_url}{path}", headers=headers, json=body)
         if response.is_error:
-            detail = response.json().get("msg", response.text) if response.content else "Supabase request failed"
+            detail = "Supabase request failed"
+            if response.content:
+                try:
+                    payload = response.json()
+                    if isinstance(payload, dict):
+                        detail = str(
+                            payload.get("msg")
+                            or payload.get("message")
+                            or payload.get("error_description")
+                            or payload.get("error")
+                            or response.text
+                        )
+                    else:
+                        detail = response.text or detail
+                except ValueError:
+                    detail = response.text or detail
             raise SupabaseError(detail)
-        return response.json() if response.content else None
+        if not response.content:
+            return None
+        try:
+            return response.json()
+        except ValueError as exc:
+            raise SupabaseError("Invalid JSON response received from database service") from exc

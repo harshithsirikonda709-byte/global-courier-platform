@@ -549,6 +549,80 @@ class PickupProcessingTests(unittest.IsolatedAsyncioTestCase):
         res_profile = await self.client.get("/api/v1/driver/profile", headers=self.driver_headers)
         self.assertEqual(res_profile.status_code, 403)
 
+    async def test_invalid_uuid_rejected_across_admin_and_driver_endpoints(self):
+        """Malformed UUID identifiers are rejected with 422 before PostgREST queries run."""
+        r1 = await self.client.get("/api/v1/admin/bookings?driver_id=not-a-uuid", headers=self.admin_headers)
+        self.assertEqual(r1.status_code, 422)
+
+        r2 = await self.client.post(
+            "/api/v1/admin/bookings/bad-uuid/assign",
+            headers=self.admin_headers,
+            json={"driver_id": self.driver_id},
+        )
+        self.assertEqual(r2.status_code, 422)
+
+        r3 = await self.client.post(
+            "/api/v1/driver/bookings/bad-uuid/inspect",
+            headers=self.driver_headers,
+            json={
+                "actual_weight_kg": 2.0,
+                "actual_length_cm": 20.0,
+                "actual_width_cm": 15.0,
+                "actual_height_cm": 10.0,
+                "packaging_status": "ORIGINAL",
+            },
+        )
+        self.assertEqual(r3.status_code, 422)
+
+        r4 = await self.client.patch(
+            "/api/v1/driver/bookings/bad-uuid/status",
+            headers=self.driver_headers,
+            json={"status": "IN_TRANSIT"},
+        )
+        self.assertEqual(r4.status_code, 422)
+        self.request.assert_not_called()
+
+
+class SupabaseClientHardeningTests(unittest.IsolatedAsyncioTestCase):
+    async def test_supabase_client_non_json_error_handled_cleanly(self):
+        """Non-JSON upstream error responses raise SupabaseError cleanly instead of JSONDecodeError."""
+        from app.services.supabase import SupabaseError
+
+        settings = Settings(
+            _env_file=None,
+            supabase_url="https://test.example",
+            supabase_anon_key="public-anon-key",
+            supabase_jwt_algorithm="HS256",
+            supabase_jwt_secret="b" * 32,
+        )
+
+        class FakeResponse:
+            is_error = True
+            content = b"<html>Bad Gateway</html>"
+            text = "<html>Bad Gateway</html>"
+
+            def json(self):
+                raise ValueError("Expecting value")
+
+        class FakeAsyncClient:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+            async def request(self, *args, **kwargs):
+                return FakeResponse()
+
+        client = SupabaseClient(settings)
+        with patch("app.services.supabase.httpx.AsyncClient", FakeAsyncClient):
+            with self.assertRaises(SupabaseError) as ctx:
+                await client._request("GET", "/rest/v1/bookings", None)
+        self.assertIn("Bad Gateway", str(ctx.exception))
+
 
 if __name__ == "__main__":
     unittest.main()
