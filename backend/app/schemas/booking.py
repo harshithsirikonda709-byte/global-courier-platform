@@ -1,8 +1,9 @@
 from datetime import date, datetime
 from enum import Enum
+from typing import Any
 from pydantic import BaseModel, EmailStr, Field
 
-from app.schemas.validators import PhoneNumber
+from app.schemas.validators import OptionalPhoneNumber, PhoneNumber
 
 
 class BookingStatus(str, Enum):
@@ -65,6 +66,32 @@ class BookingCreateRequest(BaseModel):
     special_instructions: str | None = Field(default=None, max_length=1000, description="Special handling or delivery notes")
 
 
+class BookingUpdateRequest(BaseModel):
+    """Permitted editable fields for customer-owned bookings prior to parcel collection."""
+
+    pickup_name: str | None = Field(default=None, min_length=2, max_length=120)
+    pickup_phone: OptionalPhoneNumber = Field(default=None, description="Updated pickup phone (7-15 digits, no letters)")
+    pickup_address_line_1: str | None = Field(default=None, min_length=3, max_length=200)
+    pickup_address_line_2: str | None = Field(default=None, max_length=200)
+    pickup_city: str | None = Field(default=None, min_length=2, max_length=100)
+    pickup_state: str | None = Field(default=None, min_length=2, max_length=100)
+    pickup_postal_code: str | None = Field(default=None, min_length=3, max_length=20)
+    pickup_country: str | None = Field(default=None, max_length=100)
+    pickup_date: date | None = Field(default=None)
+    pickup_time_slot: str | None = Field(default=None, max_length=100)
+    receiver_name: str | None = Field(default=None, min_length=2, max_length=120)
+    receiver_phone: OptionalPhoneNumber = Field(default=None, description="Updated receiver phone (7-15 digits, no letters)")
+    receiver_email: EmailStr | None = Field(default=None)
+    receiver_address_line_1: str | None = Field(default=None, min_length=3, max_length=200)
+    receiver_address_line_2: str | None = Field(default=None, max_length=200)
+    receiver_city: str | None = Field(default=None, min_length=2, max_length=100)
+    receiver_state: str | None = Field(default=None, min_length=2, max_length=100)
+    receiver_postal_code: str | None = Field(default=None, min_length=3, max_length=20)
+    receiver_country: str | None = Field(default=None, max_length=100)
+    parcel_description: str | None = Field(default=None, max_length=500)
+    special_instructions: str | None = Field(default=None, max_length=1000)
+
+
 class BookingResponse(BaseModel):
     id: str
     tracking_number: str
@@ -75,7 +102,7 @@ class BookingResponse(BaseModel):
     parcel: ParcelDetails
     special_instructions: str | None = None
 
-    # Day 4 / Day 5 fields
+    # Day 4 / Day 5 / Phase 5-6 fields
     assigned_driver_id: str | None = None
     actual_weight_kg: float | None = None
     actual_length_cm: float | None = None
@@ -83,7 +110,11 @@ class BookingResponse(BaseModel):
     actual_height_cm: float | None = None
     packaging_status: str | None = None
     packaging_condition: str | None = None
+    parcel_condition: str | None = None
     inspection_notes: str | None = None
+    pickup_accepted_at: datetime | None = None
+    pickup_completed_at: datetime | None = None
+    pickup_completion_notes: str | None = None
     estimated_price: float | None = None
     final_price: float | None = None
 
@@ -115,6 +146,13 @@ class PackagingCondition(str, Enum):
     MINOR_WEAR = "MINOR_WEAR"
     DAMAGED = "DAMAGED"
     UNSAFE = "UNSAFE"
+
+
+class ParcelCondition(str, Enum):
+    GOOD = "GOOD"
+    MINOR_DAMAGE = "MINOR_DAMAGE"
+    DAMAGED = "DAMAGED"
+    TAMPERED = "TAMPERED"
 
 
 class VehicleType(str, Enum):
@@ -160,6 +198,10 @@ class PickupExecutiveListResponse(BaseModel):
     total: int
 
 
+class PickupExecutiveStatusUpdateRequest(BaseModel):
+    is_active: bool = Field(description="Whether the pickup executive account is active for assignments")
+
+
 class PickupAssignRequest(BaseModel):
     driver_id: str = Field(min_length=36, max_length=36, description="UUID of the assigned pickup executive")
 
@@ -172,6 +214,15 @@ class PickupAssignResponse(BaseModel):
     message: str = "Pickup executive assigned successfully"
 
 
+class PickupAcceptResponse(BaseModel):
+    id: str
+    tracking_number: str
+    status: BookingStatus
+    assigned_driver_id: str
+    pickup_accepted_at: datetime | None = None
+    message: str = "Pickup assignment accepted successfully"
+
+
 class ParcelInspectRequest(BaseModel):
     actual_weight_kg: float = Field(gt=0, le=1000, description="Inspected dead weight in kilograms")
     actual_length_cm: float = Field(gt=0, le=500, description="Inspected length in centimeters")
@@ -179,7 +230,9 @@ class ParcelInspectRequest(BaseModel):
     actual_height_cm: float = Field(gt=0, le=500, description="Inspected height in centimeters")
     packaging_status: PackagingStatus = Field(description="Packaging status determined during inspection")
     packaging_condition: PackagingCondition = Field(default=PackagingCondition.INTACT, description="Physical packaging condition")
+    parcel_condition: ParcelCondition = Field(default=ParcelCondition.GOOD, description="Physical parcel content condition")
     inspection_notes: str | None = Field(default=None, max_length=1000, description="Detailed inspection observations")
+    pickup_completion_notes: str | None = Field(default=None, max_length=1000, description="Pickup completion summary or handover note")
     special_instructions: str | None = Field(default=None, max_length=1000, description="Updated handling instructions")
 
 
@@ -193,8 +246,12 @@ class ParcelInspectResponse(BaseModel):
     actual_height_cm: float
     packaging_status: str
     packaging_condition: str
+    parcel_condition: str = ParcelCondition.GOOD.value
     inspection_notes: str | None = None
+    pickup_completed_at: datetime | None = None
+    pickup_completion_notes: str | None = None
     final_price: float
+    pricing_breakdown: dict[str, Any] | None = None
     message: str = "Parcel inspection completed and final price computed successfully"
 
 
@@ -206,11 +263,42 @@ class ParcelInspectionRecordResponse(BaseModel):
     actual_length_cm: float
     actual_width_cm: float
     actual_height_cm: float
+    parcel_condition: ParcelCondition = ParcelCondition.GOOD
     packaging_condition: PackagingCondition
     packaging_status: PackagingStatus
     inspection_notes: str | None = None
     calculated_final_price: float
     inspected_at: datetime
+
+
+class BookingStatusHistoryItem(BaseModel):
+    id: str | None = None
+    previous_status: BookingStatus | None = None
+    new_status: BookingStatus
+    changed_by: str | None = None
+    actor_role: str = "system"
+    notes: str | None = None
+    created_at: datetime
+
+
+class BookingTrackingResponse(BaseModel):
+    id: str
+    tracking_number: str
+    status: BookingStatus
+    pickup_city: str
+    pickup_state: str
+    receiver_city: str
+    receiver_state: str
+    assigned_driver_id: str | None = None
+    pickup_accepted_at: datetime | None = None
+    pickup_completed_at: datetime | None = None
+    estimated_price: float | None = None
+    final_price: float | None = None
+    history: list[BookingStatusHistoryItem] = Field(default_factory=list)
+    inspection: ParcelInspectionRecordResponse | None = None
+    pricing_breakdown: dict[str, Any] | None = None
+    created_at: datetime
+    updated_at: datetime
 
 
 class BookingStatusUpdateRequest(BaseModel):

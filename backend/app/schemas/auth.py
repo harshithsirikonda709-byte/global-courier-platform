@@ -28,3 +28,18 @@ class AuthSession(BaseModel):
     token_type: str = "bearer"
     expires_in: int | None = None
     user_id: str
+
+
+class RefreshTokenRequest(BaseModel):
+    refresh_token: str = Field(min_length=1, description="Valid Supabase refresh token")
+
+
+class LogoutResponse(BaseModel):
+    message: str = "Logged out successfully"
+
+
+class SessionUserResponse(BaseModel):
+    user_id: str
+    role: str
+    email: str | None = None
+    expires_at: int | None = None

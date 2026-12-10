@@ -582,6 +582,127 @@ class PickupProcessingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(r4.status_code, 422)
         self.request.assert_not_called()
 
+    async def test_admin_get_and_toggle_executive_status(self):
+        deactivated_exec = {**self.active_exec_row, "is_active": False}
+        self.request.side_effect = [[self.active_exec_row], deactivated_exec]
+
+        res_get = await self.client.get(
+            f"/api/v1/admin/executives/{self.driver_id}", headers=self.admin_headers
+        )
+        self.assertEqual(res_get.status_code, 200)
+        self.assertEqual(res_get.json()["employee_code"], "EMP-101")
+
+        res_toggle = await self.client.patch(
+            f"/api/v1/admin/executives/{self.driver_id}/status",
+            headers=self.admin_headers,
+            json={"is_active": False},
+        )
+        self.assertEqual(res_toggle.status_code, 200)
+        self.assertFalse(res_toggle.json()["is_active"])
+
+        res_cust = await self.client.patch(
+            f"/api/v1/admin/executives/{self.driver_id}/status",
+            headers=self.customer_headers,
+            json={"is_active": True},
+        )
+        self.assertEqual(res_cust.status_code, 403)
+
+    async def test_driver_single_booking_and_accept_pickup_flow(self):
+        assigned_row = {
+            **self.base_booking_row,
+            "status": "PICKUP_ASSIGNED",
+            "assigned_driver_id": self.driver_id,
+        }
+        accepted_row = {
+            **assigned_row,
+            "pickup_accepted_at": "2026-11-30T10:15:00Z",
+        }
+        self.request.side_effect = [
+            [self.active_exec_row],
+            [assigned_row],
+            [self.active_exec_row],
+            [assigned_row],
+            accepted_row,
+        ]
+
+        res_detail = await self.client.get(
+            f"/api/v1/driver/bookings/{self.booking_id}", headers=self.driver_headers
+        )
+        self.assertEqual(res_detail.status_code, 200)
+        self.assertEqual(res_detail.json()["tracking_number"], self.base_booking_row["tracking_number"])
+
+        res_accept = await self.client.post(
+            f"/api/v1/driver/bookings/{self.booking_id}/accept", headers=self.driver_headers
+        )
+        self.assertEqual(res_accept.status_code, 200)
+        self.assertIsNotNone(res_accept.json()["pickup_accepted_at"])
+
+        other_driver_token = jwt.encode(
+            {
+                "sub": self.other_driver_id,
+                "aud": "authenticated",
+                "exp": int(time.time()) + 300,
+                "iss": "https://test.example/auth/v1",
+                "app_metadata": {"role": "driver"},
+            },
+            self.settings.supabase_jwt_secret,
+            algorithm="HS256",
+        )
+        self.request.side_effect = [[{**self.active_exec_row, "user_id": self.other_driver_id}], [assigned_row]]
+        res_forbidden = await self.client.post(
+            f"/api/v1/driver/bookings/{self.booking_id}/accept",
+            headers={"Authorization": f"Bearer {other_driver_token}"},
+        )
+        self.assertEqual(res_forbidden.status_code, 403)
+
+    async def test_inspect_records_parcel_condition_completion_notes_and_breakdown(self):
+        assigned_row = {
+            **self.base_booking_row,
+            "status": "PICKUP_ASSIGNED",
+            "assigned_driver_id": self.driver_id,
+        }
+        inspected_row = {
+            **assigned_row,
+            "status": "PICKED_UP",
+            "actual_weight_kg": 2.5,
+            "actual_length_cm": 35.0,
+            "actual_width_cm": 25.0,
+            "actual_height_cm": 10.0,
+            "packaging_status": "REPACKAGED",
+            "packaging_condition": "MINOR_WEAR",
+            "parcel_condition": "GOOD",
+            "inspection_notes": "Verified at doorstep",
+            "pickup_completed_at": "2026-11-30T10:30:00Z",
+            "pickup_completion_notes": "Collected from sender with signed receipt",
+            "final_price": 472.0,
+        }
+        self.request.side_effect = [[self.active_exec_row], [assigned_row], inspected_row]
+
+        res = await self.client.post(
+            f"/api/v1/driver/bookings/{self.booking_id}/inspect",
+            headers=self.driver_headers,
+            json={
+                "actual_weight_kg": 2.5,
+                "actual_length_cm": 35.0,
+                "actual_width_cm": 25.0,
+                "actual_height_cm": 10.0,
+                "packaging_status": "REPACKAGED",
+                "packaging_condition": "MINOR_WEAR",
+                "parcel_condition": "GOOD",
+                "inspection_notes": "Verified at doorstep",
+                "pickup_completion_notes": "Collected from sender with signed receipt",
+            },
+        )
+        self.assertEqual(res.status_code, 200)
+        data = res.json()
+        self.assertEqual(data["parcel_condition"], "GOOD")
+        self.assertEqual(data["pickup_completion_notes"], "Collected from sender with signed receipt")
+        self.assertIsNotNone(data["pricing_breakdown"])
+        self.assertIn("total_price", data["pricing_breakdown"])
+        rpc_body = self.request.call_args_list[-1][0][2]
+        self.assertEqual(rpc_body["p_parcel_condition"], "GOOD")
+        self.assertEqual(rpc_body["p_pickup_completion_notes"], "Collected from sender with signed receipt")
+
 
 class SupabaseClientHardeningTests(unittest.IsolatedAsyncioTestCase):
     async def test_supabase_client_non_json_error_handled_cleanly(self):

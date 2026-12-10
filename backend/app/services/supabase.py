@@ -1,6 +1,7 @@
 """HTTP client for Supabase Auth, customer_profiles, and bookings tables."""
 
 from typing import Any
+from urllib.parse import quote
 
 import httpx
 
@@ -31,6 +32,16 @@ class SupabaseClient:
 
     async def sign_in(self, email: str, password: str) -> dict[str, Any]:
         return await self._request("POST", "/auth/v1/token?grant_type=password", {"email": email, "password": password})
+
+    async def refresh_session(self, refresh_token: str) -> dict[str, Any]:
+        return await self._request(
+            "POST",
+            "/auth/v1/token?grant_type=refresh_token",
+            {"refresh_token": refresh_token},
+        )
+
+    async def sign_out(self, access_token: str) -> None:
+        await self._request("POST", "/auth/v1/logout", None, access_token)
 
     # Customer profiles
     async def profile(self, access_token: str, user_id: str) -> dict[str, Any] | None:
@@ -67,6 +78,27 @@ class SupabaseClient:
             "GET", f"/rest/v1/bookings?id=eq.{booking_id}&customer_id=eq.{customer_id}&select=*", None, access_token
         )
         return rows[0] if rows else None
+
+    async def get_booking_by_tracking(
+        self, access_token: str, tracking_number: str, customer_id: str
+    ) -> dict[str, Any] | None:
+        encoded_tracking = quote(tracking_number, safe="")
+        rows = await self._request(
+            "GET",
+            f"/rest/v1/bookings?tracking_number=eq.{encoded_tracking}&customer_id=eq.{customer_id}&select=*",
+            None,
+            access_token,
+        )
+        return rows[0] if rows else None
+
+    async def list_booking_status_history(self, access_token: str, booking_id: str) -> list[dict[str, Any]]:
+        rows = await self._request(
+            "GET",
+            f"/rest/v1/booking_status_history?booking_id=eq.{booking_id}&select=*&order=created_at.asc",
+            None,
+            access_token,
+        )
+        return rows or []
 
     async def update_booking(
         self, access_token: str, booking_id: str, customer_id: str, values: dict[str, Any]
@@ -143,6 +175,8 @@ class SupabaseClient:
         special_instructions: str | None = None,
         packaging_condition: str = "INTACT",
         inspection_notes: str | None = None,
+        parcel_condition: str = "GOOD",
+        pickup_completion_notes: str | None = None,
     ) -> dict[str, Any]:
         result = await self._request(
             "POST",
@@ -159,6 +193,8 @@ class SupabaseClient:
                 "p_special_instructions": special_instructions,
                 "p_packaging_condition": packaging_condition,
                 "p_inspection_notes": inspection_notes,
+                "p_parcel_condition": parcel_condition,
+                "p_pickup_completion_notes": pickup_completion_notes,
             },
             access_token,
         )
@@ -201,6 +237,32 @@ class SupabaseClient:
             "GET", f"/rest/v1/pickup_executives?user_id=eq.{user_id}&select=*", None, access_token
         )
         return rows[0] if rows else None
+
+    async def set_pickup_executive_status(
+        self, access_token: str, user_id: str, is_active: bool
+    ) -> dict[str, Any]:
+        result = await self._request(
+            "POST",
+            "/rest/v1/rpc/set_pickup_executive_status",
+            {"p_user_id": user_id, "p_is_active": is_active},
+            access_token,
+        )
+        if not result:
+            raise SupabaseError("Failed to update pickup executive status")
+        return result if isinstance(result, dict) else result[0]
+
+    async def accept_pickup_assignment(
+        self, access_token: str, booking_id: str, driver_id: str
+    ) -> dict[str, Any]:
+        result = await self._request(
+            "POST",
+            "/rest/v1/rpc/accept_pickup_assignment",
+            {"p_booking_id": booking_id, "p_driver_id": driver_id},
+            access_token,
+        )
+        if not result:
+            raise SupabaseError("Failed to accept pickup assignment")
+        return result if isinstance(result, dict) else result[0]
 
     async def update_executive_profile(
         self, access_token: str, user_id: str, values: dict[str, Any]

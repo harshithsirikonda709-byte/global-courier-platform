@@ -1,8 +1,19 @@
-from fastapi import APIRouter, HTTPException, Response, status
+from typing import Any
+
+from fastapi import APIRouter, Depends, HTTPException, Response, status
 from fastapi.responses import JSONResponse
 
+from app.api.deps import bearer_token, current_user_claims, get_user_role
 from app.core.config import get_settings
-from app.schemas.auth import AuthSession, ConfirmationPending, LoginRequest, RegisterRequest
+from app.schemas.auth import (
+    AuthSession,
+    ConfirmationPending,
+    LoginRequest,
+    LogoutResponse,
+    RefreshTokenRequest,
+    RegisterRequest,
+    SessionUserResponse,
+)
 from app.services.supabase import SupabaseClient, SupabaseError
 
 router = APIRouter(prefix="/auth", tags=["Authentication"])
@@ -75,6 +86,47 @@ async def register(data: RegisterRequest) -> AuthSession | Response:
         raise HTTPException(status_code=502, detail="Malformed session payload received from authentication service")
 
 
+@router.post("/refresh", response_model=AuthSession)
+async def refresh_session(data: RefreshTokenRequest) -> AuthSession:
+    """Refresh an active customer or staff authentication session."""
+    try:
+        payload = await SupabaseClient(get_settings()).refresh_session(data.refresh_token)
+    except SupabaseError as exc:
+        raise HTTPException(status_code=401, detail=str(exc))
+
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=502, detail="Unexpected response from authentication service")
+
+    try:
+        return session_from(payload)
+    except (ValueError, KeyError, TypeError, AttributeError):
+        raise HTTPException(status_code=502, detail="Malformed session payload received from authentication service")
+
+
+@router.post("/logout", response_model=LogoutResponse)
+async def logout(
+    token: str = Depends(bearer_token),
+    _claims: dict[str, Any] = Depends(current_user_claims),
+) -> LogoutResponse:
+    """Revoke the caller's active Supabase session."""
+    try:
+        await SupabaseClient(get_settings()).sign_out(token)
+        return LogoutResponse()
+    except SupabaseError as exc:
+        raise HTTPException(status_code=502, detail=f"Failed to log out session: {exc}")
+
+
+@router.get("/session", response_model=SessionUserResponse)
+async def get_current_session(claims: dict[str, Any] = Depends(current_user_claims)) -> SessionUserResponse:
+    """Validate the bearer token and return the authenticated caller's trusted session summary."""
+    return SessionUserResponse(
+        user_id=str(claims["sub"]),
+        role=get_user_role(claims),
+        email=claims.get("email"),
+        expires_at=claims.get("exp"),
+    )
+
+
 @router.post("/login", response_model=AuthSession)
 async def login(data: LoginRequest) -> AuthSession:
     try:
@@ -89,3 +141,44 @@ async def login(data: LoginRequest) -> AuthSession:
         return session_from(payload)
     except (ValueError, KeyError, TypeError, AttributeError):
         raise HTTPException(status_code=502, detail="Malformed session payload received from authentication service")
+
+
+@router.post("/refresh", response_model=AuthSession)
+async def refresh_session(data: RefreshTokenRequest) -> AuthSession:
+    """Refresh an active customer or staff authentication session."""
+    try:
+        payload = await SupabaseClient(get_settings()).refresh_session(data.refresh_token)
+    except SupabaseError as exc:
+        raise HTTPException(status_code=401, detail=str(exc))
+
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=502, detail="Unexpected response from authentication service")
+
+    try:
+        return session_from(payload)
+    except (ValueError, KeyError, TypeError, AttributeError):
+        raise HTTPException(status_code=502, detail="Malformed session payload received from authentication service")
+
+
+@router.post("/logout", response_model=LogoutResponse)
+async def logout(
+    token: str = Depends(bearer_token),
+    _claims: dict[str, Any] = Depends(current_user_claims),
+) -> LogoutResponse:
+    """Revoke the caller's active Supabase session."""
+    try:
+        await SupabaseClient(get_settings()).sign_out(token)
+        return LogoutResponse()
+    except SupabaseError as exc:
+        raise HTTPException(status_code=502, detail=f"Failed to log out session: {exc}")
+
+
+@router.get("/session", response_model=SessionUserResponse)
+async def get_current_session(claims: dict[str, Any] = Depends(current_user_claims)) -> SessionUserResponse:
+    """Validate the bearer token and return the authenticated caller's trusted session summary."""
+    return SessionUserResponse(
+        user_id=str(claims["sub"]),
+        role=get_user_role(claims),
+        email=claims.get("email"),
+        expires_at=claims.get("exp"),
+    )

@@ -15,6 +15,7 @@ from app.schemas.booking import (
     PickupExecutiveCreateRequest,
     PickupExecutiveListResponse,
     PickupExecutiveResponse,
+    PickupExecutiveStatusUpdateRequest,
 )
 from app.services.supabase import SupabaseClient, SupabaseError
 
@@ -140,6 +141,43 @@ async def create_pickup_executive(
         return PickupExecutiveResponse(**row)
     except SupabaseError as exc:
         raise HTTPException(status_code=502, detail=f"Failed to register pickup executive: {exc}")
+
+
+@router.get("/executives/{user_id}", response_model=PickupExecutiveResponse)
+async def get_pickup_executive_admin(
+    user_id: str,
+    token: str = Depends(bearer_token),
+    _admin: dict[str, Any] = Depends(require_admin),
+) -> PickupExecutiveResponse:
+    """Retrieve a single pickup executive profile."""
+    validate_uuid(user_id, "user_id")
+    try:
+        row = await SupabaseClient(get_settings()).get_executive_profile(token, user_id)
+        if not row:
+            raise HTTPException(status_code=404, detail="Pickup executive not found")
+        return PickupExecutiveResponse(**row)
+    except HTTPException:
+        raise
+    except SupabaseError as exc:
+        raise HTTPException(status_code=502, detail=f"Database query failed: {exc}")
+
+
+@router.patch("/executives/{user_id}/status", response_model=PickupExecutiveResponse)
+async def update_pickup_executive_status(
+    user_id: str,
+    data: PickupExecutiveStatusUpdateRequest,
+    token: str = Depends(bearer_token),
+    _admin: dict[str, Any] = Depends(require_admin),
+) -> PickupExecutiveResponse:
+    """Activate or deactivate a pickup executive account."""
+    validate_uuid(user_id, "user_id")
+    try:
+        row = await SupabaseClient(get_settings()).set_pickup_executive_status(token, user_id, data.is_active)
+        return PickupExecutiveResponse(**row)
+    except HTTPException:
+        raise
+    except SupabaseError as exc:
+        raise HTTPException(status_code=502, detail=f"Failed to update executive status: {exc}")
 
 
 @router.get("/bookings/{booking_id}/inspections", response_model=list[ParcelInspectionRecordResponse])
