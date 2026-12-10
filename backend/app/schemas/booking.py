@@ -115,6 +115,9 @@ class BookingResponse(BaseModel):
     pickup_accepted_at: datetime | None = None
     pickup_completed_at: datetime | None = None
     pickup_completion_notes: str | None = None
+    courier_partner_id: str | None = None
+    partner_consignment_number: str | None = None
+    handed_over_at: datetime | None = None
     estimated_price: float | None = None
     final_price: float | None = None
 
@@ -281,6 +284,66 @@ class BookingStatusHistoryItem(BaseModel):
     created_at: datetime
 
 
+class CourierPartnerCreateRequest(BaseModel):
+    partner_code: str = Field(min_length=2, max_length=32, description="Unique partner code (e.g. DHL-INT)")
+    name: str = Field(min_length=2, max_length=120, description="Authorized courier partner name")
+    contact_name: str | None = Field(default=None, max_length=120)
+    contact_phone: OptionalPhoneNumber = Field(default=None, description="Optional contact phone (7-15 digits)")
+    contact_email: EmailStr | None = Field(default=None)
+    service_regions: list[str] = Field(default_factory=list, description="Supported cities/countries/corridors")
+    is_active: bool = True
+
+
+class CourierPartnerStatusUpdateRequest(BaseModel):
+    is_active: bool
+
+
+class CourierPartnerResponse(BaseModel):
+    id: str
+    partner_code: str
+    name: str
+    contact_name: str | None = None
+    contact_phone: str | None = None
+    contact_email: str | None = None
+    service_regions: list[str] = Field(default_factory=list)
+    is_active: bool
+    created_at: datetime | None = None
+    updated_at: datetime | None = None
+
+
+class CourierPartnerListResponse(BaseModel):
+    items: list[CourierPartnerResponse]
+    total: int
+
+
+class PartnerHandoverRequest(BaseModel):
+    partner_id: str = Field(min_length=36, max_length=36, description="UUID of an active courier partner")
+    consignment_number: str = Field(min_length=3, max_length=64, description="Partner airway bill / consignment number")
+    handed_over_at: datetime | None = Field(default=None, description="UTC timestamp of physical parcel handover")
+    receipt_reference: str | None = Field(default=None, max_length=120, description="Partner handover receipt or manifest ID")
+    handover_notes: str | None = Field(default=None, max_length=1000)
+    transition_to_in_transit: bool = Field(
+        default=True,
+        description="Transition PICKED_UP booking to IN_TRANSIT upon partner handover",
+    )
+
+
+class PartnerHandoverResponse(BaseModel):
+    id: str
+    booking_id: str
+    partner_id: str
+    partner_code: str | None = None
+    partner_name: str | None = None
+    consignment_number: str
+    handed_over_at: datetime
+    handed_over_by: str | None = None
+    receipt_reference: str | None = None
+    handover_notes: str | None = None
+    tracking_mode: str = "INTERMEDIARY_HANDOVER"
+    created_at: datetime | None = None
+    updated_at: datetime | None = None
+
+
 class BookingTrackingResponse(BaseModel):
     id: str
     tracking_number: str
@@ -292,11 +355,18 @@ class BookingTrackingResponse(BaseModel):
     assigned_driver_id: str | None = None
     pickup_accepted_at: datetime | None = None
     pickup_completed_at: datetime | None = None
+    courier_partner_id: str | None = None
+    partner_consignment_number: str | None = None
+    handed_over_at: datetime | None = None
     estimated_price: float | None = None
     final_price: float | None = None
     history: list[BookingStatusHistoryItem] = Field(default_factory=list)
     inspection: ParcelInspectionRecordResponse | None = None
+    handover: PartnerHandoverResponse | None = None
     pricing_breakdown: dict[str, Any] | None = None
+    tracking_source_note: str = (
+        "Tracking reflects internal courier workflow states and recorded authorized partner handover details."
+    )
     created_at: datetime
     updated_at: datetime
 
@@ -312,3 +382,23 @@ class BookingStatusUpdateResponse(BaseModel):
     status: BookingStatus
     updated_at: datetime
     message: str = "Booking status updated successfully"
+
+
+class AdminInspectionListResponse(BaseModel):
+    items: list[ParcelInspectionRecordResponse]
+    total: int
+
+
+class AdminStatsResponse(BaseModel):
+    total_customers: int
+    total_bookings: int
+    bookings_by_status: dict[str, int]
+    active_executives: int
+    total_executives: int
+    active_partners: int
+    total_partners: int
+    inspected_bookings: int
+    handed_over_bookings: int
+    total_estimated_revenue: float
+    total_final_revenue: float
+    delivered_revenue: float

@@ -298,6 +298,7 @@ async def update_delivery_status(
             booking_id=booking_id,
             driver_id=target_driver_id,
             new_status=data.status.value,
+            notes=data.notes,
         )
 
         return BookingStatusUpdateResponse(

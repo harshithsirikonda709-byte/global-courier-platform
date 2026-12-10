@@ -18,6 +18,7 @@ from app.schemas.booking import (
     ParcelCategory,
     ParcelDetails,
     ParcelInspectionRecordResponse,
+    PartnerHandoverResponse,
     PickupDetails,
     ReceiverDetails,
 )
@@ -129,6 +130,9 @@ def to_booking_response(row: dict[str, Any]) -> BookingResponse:
         pickup_accepted_at=row.get("pickup_accepted_at"),
         pickup_completed_at=row.get("pickup_completed_at"),
         pickup_completion_notes=row.get("pickup_completion_notes"),
+        courier_partner_id=str(row["courier_partner_id"]) if row.get("courier_partner_id") else None,
+        partner_consignment_number=row.get("partner_consignment_number"),
+        handed_over_at=row.get("handed_over_at"),
         estimated_price=float(row["estimated_price"]) if row.get("estimated_price") is not None else None,
         final_price=float(row["final_price"]) if row.get("final_price") is not None else None,
         created_at=row["created_at"],
@@ -190,6 +194,17 @@ async def _build_tracking_response(
         ]
 
     inspection = ParcelInspectionRecordResponse(**inspection_rows[0]) if inspection_rows else None
+    handover: PartnerHandoverResponse | None = None
+    if row.get("courier_partner_id") or row.get("handed_over_at"):
+        handover_row = await client.get_booking_handover(token, booking_id)
+        if handover_row:
+            partner_row = await client.get_courier_partner(token, str(handover_row["partner_id"]))
+            handover = PartnerHandoverResponse(
+                **handover_row,
+                partner_code=partner_row.get("partner_code") if partner_row else None,
+                partner_name=partner_row.get("name") if partner_row else None,
+            )
+
     pricing_breakdown: dict[str, Any] | None = None
     if inspection is not None:
         pricing_breakdown = calculate_pricing(
@@ -214,10 +229,14 @@ async def _build_tracking_response(
         assigned_driver_id=str(row["assigned_driver_id"]) if row.get("assigned_driver_id") else None,
         pickup_accepted_at=row.get("pickup_accepted_at"),
         pickup_completed_at=row.get("pickup_completed_at"),
+        courier_partner_id=str(row["courier_partner_id"]) if row.get("courier_partner_id") else None,
+        partner_consignment_number=row.get("partner_consignment_number"),
+        handed_over_at=row.get("handed_over_at"),
         estimated_price=float(row["estimated_price"]) if row.get("estimated_price") is not None else None,
         final_price=float(row["final_price"]) if row.get("final_price") is not None else None,
         history=history,
         inspection=inspection,
+        handover=handover,
         pricing_breakdown=pricing_breakdown,
         created_at=row["created_at"],
         updated_at=row["updated_at"],

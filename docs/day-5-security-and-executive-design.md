@@ -86,3 +86,22 @@ Records an immutable audit trail each time a parcel is physically inspected at p
 | `POST` | `/api/v1/driver/bookings/{id}/inspect` | Active Executive (assigned) / Admin | Validates measurements, packaging condition & status, computes `final_price`, transitions booking to `PICKED_UP`, and logs row in `parcel_inspections`. |
 | `GET` | `/api/v1/driver/bookings/{id}/inspections` | Active Executive (assigned) / Admin | View inspection history for an assigned booking. |
 | `GET` | `/api/v1/admin/bookings/{id}/inspections` | Admin | View inspection history for any booking. |
+
+---
+
+## 5. Finalized Security Architecture Extensions (Phases 2–11, Migrations 005 & 006)
+
+### Database Hardening & Audit Extensions
+1. **API Input & Upstream Error Hardening (`backend/app/api/deps.py`, `backend/app/services/supabase.py`):**
+   - Added `validate_uuid()` on all path/query `booking_id`, `driver_id`, `user_id`, and `partner_id` parameters before interpolating filters into PostgREST queries (`422` validation failure prior to DB access).
+   - Hardened `SupabaseClient._request()` to safely extract upstream errors from JSON/non-JSON responses without unhandled `500` `JSONDecodeError`.
+2. **Booking Status Audit Trail (`public.booking_status_history`, Migration `005` & `006`):**
+   - Direct `INSERT`/`UPDATE`/`DELETE` revoked from `authenticated`; populated strictly by `SECURITY DEFINER` trigger `record_booking_status_history()` (`set search_path = ''`), capturing `previous_status`, `new_status`, `changed_by`, trusted `actor_role`, `notes`, and timestamp.
+3. **Executive Lifecycle & Parcel Condition (`database/005_customer_booking_tracking_executive_inspection.sql`):**
+   - Added `set_pickup_executive_status(uuid, boolean)` (`is_privileged_caller()` gated) and `accept_pickup_assignment(uuid, uuid)` (`FOR UPDATE` row-locked, active assigned executive only).
+   - Extended `bookings` and `parcel_inspections` with `parcel_condition` (`GOOD | MINOR_DAMAGE | DAMAGED | TAMPERED`), `pickup_accepted_at`, `pickup_completed_at`, and `pickup_completion_notes` without granting customer `UPDATE` privileges on any of these fields.
+4. **Courier Partner & Handover Isolation (`database/006_partner_handover_and_workflow.sql`):**
+   - Added `public.courier_partners` and `public.booking_handovers` with RLS isolation; customers can only `SELECT` handover records belonging to their own bookings and cannot mutate partners or handover fields directly.
+   - Added `register_courier_partner`, `set_courier_partner_status`, and `record_partner_handover` (`SECURITY DEFINER`, `set search_path = ''`, `is_privileged_caller()` + `FOR UPDATE` locks).
+   - Extended `update_booking_workflow_status` with optional workflow audit `p_notes` and Admin cancellation of `PENDING_PICKUP` bookings while preserving terminal state immutability (`DELIVERED`, `CANCELLED`).
+   - Added `"Admins view all customer profiles"` RLS policy on `customer_profiles` and performance indexes on `bookings(assigned_driver_id)` and `bookings(courier_partner_id)`.
