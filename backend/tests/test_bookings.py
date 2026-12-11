@@ -256,6 +256,135 @@ class BookingTests(unittest.IsolatedAsyncioTestCase):
         response = await self.client.post("/api/v1/bookings", json=self.create_payload)
         self.assertEqual(response.status_code, 401)
 
+    async def test_invalid_booking_uuid_rejected(self):
+        res_get = await self.client.get("/api/v1/bookings/not-a-uuid", headers=self.headers_a)
+        self.assertEqual(res_get.status_code, 422)
+
+        res_cancel = await self.client.post("/api/v1/bookings/bad-id&or=(id.neq.0)/cancel", headers=self.headers_a)
+        self.assertEqual(res_cancel.status_code, 422)
+        self.request.assert_not_called()
+
+    async def test_update_booking_permitted_fields_only(self):
+        updated_row = {
+            **self.db_booking_row,
+            "pickup_phone": "+919876540099",
+            "special_instructions": "Ring doorbell twice",
+        }
+        self.request.side_effect = [[self.db_booking_row], [updated_row]]
+
+        # Sending restricted fields (status, final_price) in body is ignored by BookingUpdateRequest schema
+        response = await self.client.patch(
+            f"/api/v1/bookings/{self.booking_id}",
+            headers=self.headers_a,
+            json={
+                "pickup_phone": "+919876540099",
+                "special_instructions": "Ring doorbell twice",
+                "status": "DELIVERED",
+                "final_price": 0.01,
+            },
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["pickup"]["phone"], "+919876540099")
+        patched_body = self.request.call_args_list[-1][0][2]
+        self.assertNotIn("status", patched_body)
+        self.assertNotIn("final_price", patched_body)
+
+    async def test_update_booking_validation_and_post_pickup_rejection(self):
+        res_empty = await self.client.patch(
+            f"/api/v1/bookings/{self.booking_id}", headers=self.headers_a, json={}
+        )
+        self.assertEqual(res_empty.status_code, 422)
+
+        res_bad_phone = await self.client.patch(
+            f"/api/v1/bookings/{self.booking_id}",
+            headers=self.headers_a,
+            json={"pickup_phone": "invalid-abc"},
+        )
+        self.assertEqual(res_bad_phone.status_code, 422)
+
+        picked_up_row = {**self.db_booking_row, "status": "PICKED_UP"}
+        self.request.return_value = [picked_up_row]
+        res_locked = await self.client.patch(
+            f"/api/v1/bookings/{self.booking_id}",
+            headers=self.headers_a,
+            json={"special_instructions": "Too late"},
+        )
+        self.assertEqual(res_locked.status_code, 400)
+        self.assertIn("before parcel pickup", res_locked.json()["detail"])
+
+    async def test_booking_tracking_and_customer_inspections(self):
+        inspected_booking = {
+            **self.db_booking_row,
+            "status": "PICKED_UP",
+            "actual_weight_kg": 3.0,
+            "actual_length_cm": 35.0,
+            "actual_width_cm": 25.0,
+            "actual_height_cm": 10.0,
+            "packaging_status": "REPACKAGED",
+            "packaging_condition": "MINOR_WEAR",
+            "parcel_condition": "GOOD",
+            "final_price": 448.4,
+        }
+        history_rows = [
+            {
+                "id": str(uuid4()),
+                "previous_status": None,
+                "new_status": "PENDING_PICKUP",
+                "changed_by": self.uid_a,
+                "actor_role": "customer",
+                "created_at": "2026-11-27T10:00:00Z",
+            },
+            {
+                "id": str(uuid4()),
+                "previous_status": "PENDING_PICKUP",
+                "new_status": "PICKED_UP",
+                "changed_by": str(uuid4()),
+                "actor_role": "driver",
+                "created_at": "2026-11-27T11:30:00Z",
+            },
+        ]
+        inspection_rows = [
+            {
+                "id": str(uuid4()),
+                "booking_id": self.booking_id,
+                "inspector_id": str(uuid4()),
+                "actual_weight_kg": 3.0,
+                "actual_length_cm": 35.0,
+                "actual_width_cm": 25.0,
+                "actual_height_cm": 10.0,
+                "parcel_condition": "GOOD",
+                "packaging_condition": "MINOR_WEAR",
+                "packaging_status": "REPACKAGED",
+                "inspection_notes": "Sealed at doorstep",
+                "calculated_final_price": 448.4,
+                "inspected_at": "2026-11-27T11:30:00Z",
+            }
+        ]
+
+        self.request.side_effect = [
+            [inspected_booking],
+            history_rows,
+            inspection_rows,
+            [inspected_booking],
+            inspection_rows,
+        ]
+
+        res_track = await self.client.get(
+            f"/api/v1/bookings/track/{self.db_booking_row['tracking_number']}",
+            headers=self.headers_a,
+        )
+        self.assertEqual(res_track.status_code, 200)
+        track_body = res_track.json()
+        self.assertEqual(len(track_body["history"]), 2)
+        self.assertEqual(track_body["inspection"]["parcel_condition"], "GOOD")
+        self.assertIn("total_price", track_body["pricing_breakdown"])
+
+        res_insp = await self.client.get(
+            f"/api/v1/bookings/{self.booking_id}/inspections", headers=self.headers_a
+        )
+        self.assertEqual(res_insp.status_code, 200)
+        self.assertEqual(res_insp.json()[0]["calculated_final_price"], 448.4)
+
 
 if __name__ == "__main__":
     unittest.main()

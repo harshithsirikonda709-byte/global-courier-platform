@@ -254,6 +254,158 @@ async def run_live_security_checks():
                 assert r_deactivated.status_code == 403, f"Expected 403 for deactivated exec, got {r_deactivated.status_code}"
                 print("[PASS] 7c. Staging API rejected deactivated executive (403)")
 
+        # 8. Genuine concurrent-session race test via simultaneous PostgREST RPC connections
+        service_role_key = os.getenv("SUPABASE_SERVICE_ROLE_KEY")
+        if service_role_key:
+            srv_headers = {
+                "apikey": settings.supabase_anon_key,
+                "Authorization": f"Bearer {service_role_key}",
+                "Content-Type": "application/json",
+                "Prefer": "return=representation",
+            }
+            # Create a fresh booking + active executive + unassigned + deactivated executive
+            race_booking_payload = {
+                **booking_payload,
+                "tracking_number": f"GCP-RACE-{uid_suffix.upper()}",
+            }
+            c_race = await client.post(f"{base_url}/rest/v1/bookings", headers=headers_a, json=race_booking_payload)
+            assert c_race.status_code == 201, f"Race booking setup failed: {c_race.text}"
+            race_booking_id = c_race.json()[0]["id"]
+
+            tok_exec1, uid_exec1 = await register_or_login(
+                client, base_url, base_headers, f"sec.exec1.{uid_suffix}@gmail.com", password, "Assigned Exec"
+            )
+            tok_exec2, uid_exec2 = await register_or_login(
+                client, base_url, base_headers, f"sec.exec2.{uid_suffix}@gmail.com", password, "Unassigned Exec"
+            )
+            tok_exec3, uid_exec3 = await register_or_login(
+                client, base_url, base_headers, f"sec.exec3.{uid_suffix}@gmail.com", password, "Deactivated Exec"
+            )
+            assert tok_exec1 and tok_exec2 and tok_exec3, "Failed to create staging executive test users"
+
+            for idx, (e_uid, active_flag) in enumerate([(uid_exec1, True), (uid_exec2, True), (uid_exec3, False)], start=1):
+                reg_exec = await client.post(
+                    f"{base_url}/rest/v1/pickup_executives",
+                    headers=srv_headers,
+                    json={
+                        "user_id": e_uid,
+                        "employee_code": f"EMP-LIVE-{uid_suffix.upper()}-{idx}",
+                        "full_name": f"Live Exec {idx}",
+                        "phone": f"+91987654000{idx}",
+                        "vehicle_type": "BIKE",
+                        "service_city": "Hyderabad",
+                        "service_state": "Telangana",
+                        "is_active": active_flag,
+                    },
+                )
+                assert reg_exec.status_code in (200, 201), f"Failed to register staging executive {idx}: {reg_exec.text}"
+
+            assign_res = await client.post(
+                f"{base_url}/rest/v1/rpc/assign_pickup_executive",
+                headers=srv_headers,
+                json={"p_booking_id": race_booking_id, "p_driver_id": uid_exec1},
+            )
+            assert assign_res.status_code == 200, f"Service-role assign failed: {assign_res.text}"
+
+            # 8a. Verify unassigned & deactivated executive rejections directly against PostgREST
+            r_unassigned_rpc = await client.post(
+                f"{base_url}/rest/v1/rpc/inspect_parcel_and_pickup",
+                headers={**base_headers, "Authorization": f"Bearer {tok_exec2}"},
+                json={
+                    "p_booking_id": race_booking_id, "p_driver_id": uid_exec2,
+                    "p_actual_weight": 2.5, "p_actual_length": 30, "p_actual_width": 20, "p_actual_height": 15,
+                    "p_packaging_status": "ORIGINAL", "p_final_price": 424.80,
+                },
+            )
+            assert r_unassigned_rpc.status_code in (401, 403), f"Unassigned exec was not rejected: {r_unassigned_rpc.status_code} {r_unassigned_rpc.text}"
+
+            r_deactivated_rpc = await client.post(
+                f"{base_url}/rest/v1/rpc/inspect_parcel_and_pickup",
+                headers={**base_headers, "Authorization": f"Bearer {tok_exec3}"},
+                json={
+                    "p_booking_id": race_booking_id, "p_driver_id": uid_exec3,
+                    "p_actual_weight": 2.5, "p_actual_length": 30, "p_actual_width": 20, "p_actual_height": 15,
+                    "p_packaging_status": "ORIGINAL",
+                },
+            )
+            assert r_deactivated_rpc.status_code in (401, 403), f"Deactivated exec was not rejected: {r_deactivated_rpc.status_code} {r_deactivated_rpc.text}"
+            print("[PASS] 8a. Live PostgREST rejected unassigned & deactivated executives (401/403)")
+
+            # 8a-2. Verify assigned active executive CANNOT submit a tampered final price directly to RPC
+            exec1_headers = {**base_headers, "Authorization": f"Bearer {tok_exec1}"}
+            r_tampered_price = await client.post(
+                f"{base_url}/rest/v1/rpc/inspect_parcel_and_pickup",
+                headers=exec1_headers,
+                json={
+                    "p_booking_id": race_booking_id,
+                    "p_driver_id": uid_exec1,
+                    "p_actual_weight": 2.8,
+                    "p_actual_length": 32,
+                    "p_actual_width": 22,
+                    "p_actual_height": 16,
+                    "p_packaging_status": "REPACKAGED",
+                    "p_final_price": 0.01,
+                },
+            )
+            assert r_tampered_price.status_code in (401, 403), (
+                f"Manipulated p_final_price was NOT rejected via direct RPC! Got {r_tampered_price.status_code} {r_tampered_price.text}"
+            )
+            print("[PASS] 8a-2. Direct PostgREST RPC rejected manipulated final_price (403)")
+
+            # 8b. Fire two simultaneous HTTP sessions to inspect_parcel_and_pickup (server computes canonical final_price)
+            inspect_body = {
+                "p_booking_id": race_booking_id,
+                "p_driver_id": uid_exec1,
+                "p_actual_weight": 2.8,
+                "p_actual_length": 32,
+                "p_actual_width": 22,
+                "p_actual_height": 16,
+                "p_packaging_status": "REPACKAGED",
+                "p_packaging_condition": "MINOR_WEAR",
+                "p_inspection_notes": "Concurrent session race test",
+            }
+
+            async def call_inspect():
+                async with httpx.AsyncClient(timeout=20) as c_sess:
+                    return await c_sess.post(
+                        f"{base_url}/rest/v1/rpc/inspect_parcel_and_pickup",
+                        headers=exec1_headers,
+                        json=inspect_body,
+                    )
+
+            res_i1, res_i2 = await asyncio.gather(call_inspect(), call_inspect())
+            inspect_codes = sorted([res_i1.status_code, res_i2.status_code])
+            assert inspect_codes[0] != 200 and inspect_codes[1] == 200, (
+                f"Concurrent inspect race failed! Expected 1 success & 1 failure, got {res_i1.status_code}/{res_i2.status_code}"
+            )
+
+            insp_rows = await client.get(
+                f"{base_url}/rest/v1/parcel_inspections?booking_id=eq.{race_booking_id}&select=id",
+                headers=srv_headers,
+            )
+            assert insp_rows.status_code == 200 and len(insp_rows.json()) == 1, (
+                f"Expected exactly 1 inspection row after race, got {insp_rows.text}"
+            )
+            print("[PASS] 8b. Concurrent-session inspect_parcel_and_pickup: 1 succeeded, 1 rejected, 1 inspection row created")
+
+            # 8c. Fire two simultaneous HTTP sessions to update_booking_workflow_status (PICKED_UP -> IN_TRANSIT)
+            async def call_status():
+                async with httpx.AsyncClient(timeout=20) as c_sess:
+                    return await c_sess.post(
+                        f"{base_url}/rest/v1/rpc/update_booking_workflow_status",
+                        headers=exec1_headers,
+                        json={"p_booking_id": race_booking_id, "p_driver_id": uid_exec1, "p_new_status": "IN_TRANSIT"},
+                    )
+
+            res_s1, res_s2 = await asyncio.gather(call_status(), call_status())
+            status_codes = sorted([res_s1.status_code, res_s2.status_code])
+            assert status_codes[0] != 200 and status_codes[1] == 200, (
+                f"Concurrent status update race failed! Expected 1 success & 1 failure, got {res_s1.status_code}/{res_s2.status_code}"
+            )
+            print("[PASS] 8c. Concurrent-session update_booking_workflow_status: 1 succeeded, 1 rejected cleanly")
+        else:
+            print("[INFO] 8. Set SUPABASE_SERVICE_ROLE_KEY to also execute automated concurrent-session & executive RPC race checks.")
+
     print("=" * 70)
     print("ALL LIVE SUPABASE SECURITY CHECKS PASSED!")
     print("=" * 70)

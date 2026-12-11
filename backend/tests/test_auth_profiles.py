@@ -333,6 +333,31 @@ class AuthProfileTests(unittest.IsolatedAsyncioTestCase):
         s3 = Settings(_env_file=None, cors_allowed_origins="http://localhost:3000")
         self.assertEqual(s3.cors_allowed_origins, ["http://localhost:3000"])
 
+    # 7. Session lifecycle tests (refresh, logout, session check)
+    async def test_refresh_session_and_logout_flow(self):
+        self.request.return_value = self.session_payload
+        res_refresh = await self.client.post("/api/v1/auth/refresh", json={"refresh_token": "mock-refresh-token"})
+        self.assertEqual(res_refresh.status_code, 200)
+        self.assertEqual(res_refresh.json()["access_token"], self.token_a)
+
+        self.request.side_effect = SupabaseError("Invalid refresh token")
+        res_bad_refresh = await self.client.post("/api/v1/auth/refresh", json={"refresh_token": "expired"})
+        self.assertEqual(res_bad_refresh.status_code, 401)
+        self.request.side_effect = None
+
+        res_session = await self.client.get("/api/v1/auth/session", headers=self.headers_a)
+        self.assertEqual(res_session.status_code, 200)
+        self.assertEqual(res_session.json()["user_id"], self.uid_customer_a)
+        self.assertEqual(res_session.json()["role"], "customer")
+
+        self.request.return_value = None
+        res_logout = await self.client.post("/api/v1/auth/logout", headers=self.headers_a)
+        self.assertEqual(res_logout.status_code, 200)
+        self.assertIn("Logged out", res_logout.json()["message"])
+
+        res_unauth_logout = await self.client.post("/api/v1/auth/logout")
+        self.assertEqual(res_unauth_logout.status_code, 401)
+
 
 if __name__ == "__main__":
     unittest.main()
