@@ -143,8 +143,9 @@ All protected endpoints require `Authorization: Bearer <supabase_jwt>`. Standard
   - `GET /api/v1/admin/partners` (`?active_only=true|false`)
   - `POST /api/v1/admin/partners` (`CourierPartnerCreateRequest`)
   - `PATCH /api/v1/admin/partners/{partner_id}/status` (`{ "is_active": true|false }`)
-  - `POST /api/v1/admin/bookings/{booking_id}/handover` (`{ partner_id, consignment_number, handed_over_at?, receipt_reference?, handover_notes?, transition_to_in_transit? }`)
-  - `GET /api/v1/admin/bookings/{booking_id}/handover`
+  - `POST /api/v1/admin/bookings/{booking_id}/handover` (`{ partner_id, consignment_number, handed_over_at?, receipt_reference?, handover_notes?, transition_to_in_transit?, allow_rehandover? }`)
+  - `GET /api/v1/admin/bookings/{booking_id}/handover` (latest active handover)
+  - `GET /api/v1/admin/bookings/{booking_id}/handovers` (complete append-only handover audit history)
 - **Operational Stats:** `GET /api/v1/admin/stats` -> database-backed customer, booking, status breakdown, executive, partner, inspection, handover, and revenue totals.
 
 ---

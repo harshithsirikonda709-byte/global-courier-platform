@@ -261,8 +261,71 @@ end;
 $$;
 
 -- =========================================================================
--- 5. Update inspect_parcel_and_pickup for Parcel Condition & Completion (Phase 6)
+-- 5. Authoritative Server-Side Pricing & Hardened inspect_parcel_and_pickup
 -- =========================================================================
+create or replace function public.calculate_courier_price(
+  p_weight_kg numeric,
+  p_length_cm numeric,
+  p_width_cm numeric,
+  p_height_cm numeric,
+  p_category text,
+  p_packaging_status text,
+  p_pickup_state text,
+  p_receiver_state text
+)
+returns numeric
+language plpgsql
+immutable
+set search_path = ''
+as $$
+declare
+  v_volumetric_weight numeric;
+  v_chargeable_weight numeric;
+  v_base_fee numeric := 50.00;
+  v_weight_fee numeric := 0.00;
+  v_category_surcharge numeric := 0.00;
+  v_packaging_surcharge numeric := 0.00;
+  v_interstate_fee numeric := 0.00;
+  v_subtotal numeric;
+  v_tax_amount numeric;
+begin
+  v_volumetric_weight := round((p_length_cm * p_width_cm * p_height_cm) / 5000.0, 2);
+  v_chargeable_weight := round(greatest(p_weight_kg, v_volumetric_weight), 2);
+
+  if v_chargeable_weight > 0.5 then
+    v_weight_fee := round((v_chargeable_weight - 0.5) * 40.00, 2);
+  end if;
+
+  v_category_surcharge := case lower(coalesce(p_category, 'general'))
+    when 'document' then 0.00
+    when 'clothing' then 20.00
+    when 'general' then 0.00
+    when 'electronics' then 100.00
+    when 'perishable' then 120.00
+    when 'fragile' then 150.00
+    else 0.00
+  end;
+
+  v_packaging_surcharge := case upper(coalesce(p_packaging_status, 'ORIGINAL'))
+    when 'ORIGINAL' then 0.00
+    when 'REPACKAGED' then 50.00
+    when 'CUSTOM_CRATING' then 200.00
+    when 'DAMAGED' then 0.00
+    else 0.00
+  end;
+
+  if length(trim(coalesce(p_pickup_state, ''))) > 0
+     and length(trim(coalesce(p_receiver_state, ''))) > 0
+     and lower(trim(p_pickup_state)) <> lower(trim(p_receiver_state)) then
+    v_interstate_fee := 80.00;
+  end if;
+
+  v_subtotal := round(v_base_fee + v_weight_fee + v_category_surcharge + v_packaging_surcharge + v_interstate_fee, 2);
+  v_tax_amount := round(v_subtotal * 0.18, 2);
+  return round(v_subtotal + v_tax_amount, 2);
+end;
+$$;
+
 drop function if exists public.inspect_parcel_and_pickup(
   uuid, uuid, numeric, numeric, numeric, numeric, text, numeric, text, text, text
 );
@@ -275,7 +338,7 @@ create or replace function public.inspect_parcel_and_pickup(
   p_actual_width numeric,
   p_actual_height numeric,
   p_packaging_status text,
-  p_final_price numeric,
+  p_final_price numeric default null,
   p_special_instructions text default null,
   p_packaging_condition text default 'INTACT',
   p_inspection_notes text default null,
@@ -292,6 +355,7 @@ declare
   v_caller_uid uuid := auth.uid();
   v_is_privileged boolean := public.is_privileged_caller();
   v_is_driver boolean := public.is_authorized_executive();
+  v_calculated_price numeric;
 begin
   if not v_is_privileged and not v_is_driver then
     raise exception 'Forbidden: Authorized pickup executive or administrator required'
@@ -317,10 +381,6 @@ begin
 
   if p_actual_weight <= 0 or p_actual_length <= 0 or p_actual_width <= 0 or p_actual_height <= 0 then
     raise exception 'Actual weight and dimensions must be greater than zero';
-  end if;
-
-  if p_final_price < 0 then
-    raise exception 'Final price cannot be negative';
   end if;
 
   select * into v_booking
@@ -349,6 +409,25 @@ begin
     raise exception 'Booking must be in PICKUP_ASSIGNED status to inspect (current: %)', v_booking.status;
   end if;
 
+  -- Compute authoritative final price server-side from verified booking route/category & actual measurements
+  v_calculated_price := public.calculate_courier_price(
+    p_actual_weight,
+    p_actual_length,
+    p_actual_width,
+    p_actual_height,
+    v_booking.parcel_category,
+    p_packaging_status,
+    v_booking.pickup_state,
+    v_booking.receiver_state
+  );
+
+  -- Reject any caller attempting to submit a tampered or mismatched final price
+  if p_final_price is not null and (p_final_price < 0 or abs(p_final_price - v_calculated_price) > 0.01) then
+    raise exception 'Forbidden: Submitted final price (%) does not match server pricing rules (%)',
+      p_final_price, v_calculated_price
+      using errcode = '42501';
+  end if;
+
   update public.bookings
   set actual_weight_kg = p_actual_weight,
       actual_length_cm = p_actual_length,
@@ -360,7 +439,7 @@ begin
       inspection_notes = p_inspection_notes,
       pickup_completed_at = now(),
       pickup_completion_notes = p_pickup_completion_notes,
-      final_price = p_final_price,
+      final_price = v_calculated_price,
       special_instructions = coalesce(p_special_instructions, special_instructions),
       status = 'PICKED_UP',
       updated_at = now()
@@ -395,19 +474,21 @@ begin
     p_packaging_condition,
     p_packaging_status,
     p_inspection_notes,
-    p_final_price
+    v_calculated_price
   );
 
   return v_booking;
 end;
 $$;
 
+revoke all on function public.calculate_courier_price(numeric, numeric, numeric, numeric, text, text, text, text) from public, anon;
 revoke all on function public.set_pickup_executive_status(uuid, boolean) from public, anon;
 revoke all on function public.accept_pickup_assignment(uuid, uuid) from public, anon;
 revoke all on function public.inspect_parcel_and_pickup(
   uuid, uuid, numeric, numeric, numeric, numeric, text, numeric, text, text, text, text, text
 ) from public, anon;
 
+grant execute on function public.calculate_courier_price(numeric, numeric, numeric, numeric, text, text, text, text) to authenticated, service_role;
 grant execute on function public.set_pickup_executive_status(uuid, boolean) to authenticated, service_role;
 grant execute on function public.accept_pickup_assignment(uuid, uuid) to authenticated, service_role;
 grant execute on function public.inspect_parcel_and_pickup(

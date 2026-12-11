@@ -11,6 +11,8 @@ import jwt
 
 from app.core.config import Settings
 from app.main import app
+from app.schemas.booking import ParcelCategory
+from app.services.pricing import calculate_pricing
 from app.services.supabase import SupabaseClient, SupabaseError
 
 
@@ -49,7 +51,7 @@ class InMemorySupabaseBackend:
         self.bookings: dict[str, dict] = {}
         self.inspections: dict[str, dict] = {}
         self.partners: dict[str, dict] = {}
-        self.handovers: dict[str, dict] = {}
+        self.handovers: dict[str, list[dict]] = {}
         self.history: list[dict] = []
 
     def _caller_context(self, token: str | None) -> tuple[str, str]:
@@ -221,8 +223,10 @@ class InMemorySupabaseBackend:
         if path.startswith("/rest/v1/booking_handovers"):
             qs = parse_qs(urlparse(path).query)
             bid = qs["booking_id"][0].removeprefix("eq.")
-            h = self.handovers.get(bid)
-            return [deepcopy(h)] if h else []
+            rows = self.handovers.get(bid, [])
+            if qs.get("is_current") == ["eq.true"]:
+                rows = [h for h in rows if h.get("is_current", True)]
+            return [deepcopy(h) for h in rows]
 
         # RPCs
         if path == "/rest/v1/rpc/cancel_customer_booking":
@@ -292,6 +296,21 @@ class InMemorySupabaseBackend:
             row = self.bookings[bid]
             if row["status"] != "PICKUP_ASSIGNED" or bid in self.inspections:
                 raise SupabaseError("Duplicate or invalid inspection state")
+            server_price = calculate_pricing(
+                weight_kg=body["p_actual_weight"],
+                length_cm=body["p_actual_length"],
+                width_cm=body["p_actual_width"],
+                height_cm=body["p_actual_height"],
+                category=ParcelCategory(row["parcel_category"]),
+                packaging_status=body["p_packaging_status"],
+                pickup_state=row.get("pickup_state") or "",
+                receiver_state=row.get("receiver_state") or "",
+            ).total_price
+            submitted_price = body.get("p_final_price")
+            if submitted_price is not None and (submitted_price < 0 or abs(submitted_price - server_price) > 0.01):
+                raise SupabaseError(
+                    f"Forbidden: Submitted final price ({submitted_price}) does not match server pricing rules ({server_price})"
+                )
             row.update(
                 {
                     "actual_weight_kg": body["p_actual_weight"],
@@ -304,7 +323,7 @@ class InMemorySupabaseBackend:
                     "inspection_notes": body.get("p_inspection_notes"),
                     "pickup_completion_notes": body.get("p_pickup_completion_notes"),
                     "pickup_completed_at": self.now,
-                    "final_price": body["p_final_price"],
+                    "final_price": server_price,
                     "status": "PICKED_UP",
                 }
             )
@@ -320,7 +339,7 @@ class InMemorySupabaseBackend:
                 "packaging_condition": body["p_packaging_condition"],
                 "packaging_status": body["p_packaging_status"],
                 "inspection_notes": body.get("p_inspection_notes"),
-                "calculated_final_price": body["p_final_price"],
+                "calculated_final_price": server_price,
                 "inspected_at": self.now,
             }
             self._record_history(bid, "PICKUP_ASSIGNED", "PICKED_UP", caller_uid, caller_role)
@@ -352,6 +371,14 @@ class InMemorySupabaseBackend:
             pid = body["p_partner_id"]
             row = self.bookings[bid]
             prev = row["status"]
+            existing_rows = self.handovers.setdefault(bid, [])
+            active_rows = [h for h in existing_rows if h.get("is_current", True)]
+            if active_rows:
+                if not body.get("p_allow_rehandover", False):
+                    raise SupabaseError("Booking already has an active partner handover record")
+                for h in active_rows:
+                    h["is_current"] = False
+                    h["superseded_at"] = self.now
             next_st = "IN_TRANSIT" if body.get("p_transition_to_in_transit", True) and prev == "PICKED_UP" else prev
             handover = {
                 "id": str(uuid4()),
@@ -362,16 +389,18 @@ class InMemorySupabaseBackend:
                 "handed_over_by": caller_uid,
                 "receipt_reference": body.get("p_receipt_reference"),
                 "handover_notes": body.get("p_handover_notes"),
+                "is_current": True,
+                "superseded_at": None,
                 "tracking_mode": "INTERMEDIARY_HANDOVER",
                 "created_at": self.now,
                 "updated_at": self.now,
             }
-            self.handovers[bid] = handover
+            existing_rows.append(handover)
             row["courier_partner_id"] = pid
             row["partner_consignment_number"] = body["p_consignment_number"]
             row["handed_over_at"] = handover["handed_over_at"]
             row["status"] = next_st
-            if next_st != prev:
+            if next_st != prev or active_rows:
                 self._record_history(bid, prev, next_st, caller_uid, "admin", body.get("p_handover_notes"))
             return deepcopy(handover)
 
@@ -553,6 +582,35 @@ class EndToEndBackendScenarioTests(unittest.IsolatedAsyncioTestCase):
         r_acc = await self.client.post(f"/api/v1/driver/bookings/{b2_id}/accept", headers=self.exec1_headers)
         self.assertEqual(r_acc.status_code, 200)
 
+        # Direct RPC security check: assigned executive CANNOT pass manipulated final_price directly
+        with self.assertRaises(SupabaseError):
+            await SupabaseClient(self.settings).inspect_parcel_and_pickup(
+                access_token=self.exec1_headers["Authorization"].split(" ")[1],
+                booking_id=b2_id,
+                driver_id=self.uid_exec1,
+                actual_weight=3.0,
+                actual_length=35.0,
+                actual_width=25.0,
+                actual_height=10.0,
+                packaging_status="REPACKAGED",
+                final_price=0.01,
+            )
+
+        # API security check: client cannot submit final_price in /inspect payload
+        r_bad_inspect = await self.client.post(
+            f"/api/v1/driver/bookings/{b2_id}/inspect",
+            headers=self.exec1_headers,
+            json={
+                "actual_weight_kg": 3.0,
+                "actual_length_cm": 35.0,
+                "actual_width_cm": 25.0,
+                "actual_height_cm": 10.0,
+                "packaging_status": "REPACKAGED",
+                "final_price": 0.01,
+            },
+        )
+        self.assertEqual(r_bad_inspect.status_code, 422)
+
         # Scenario C & G: Concurrent inspection requests -> 1 wins, duplicate loses
         inspect_payload = {
             "actual_weight_kg": 3.0,
@@ -600,12 +658,44 @@ class EndToEndBackendScenarioTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(r_handover.status_code, 200)
         self.assertEqual(r_handover.json()["consignment_number"], "AWB-2026-112233")
 
+        # Audit preservation: implicit overwrite fails; explicit re-handover preserves both rows
+        r_dup_handover = await self.client.post(
+            f"/api/v1/admin/bookings/{b2_id}/handover",
+            headers=self.admin_headers,
+            json={
+                "partner_id": partner_id,
+                "consignment_number": "AWB-OVERWRITE",
+            },
+        )
+        self.assertEqual(r_dup_handover.status_code, 502)
+
+        r_rehandover = await self.client.post(
+            f"/api/v1/admin/bookings/{b2_id}/handover",
+            headers=self.admin_headers,
+            json={
+                "partner_id": partner_id,
+                "consignment_number": "AWB-2026-998877",
+                "receipt_reference": "HUB-RCPT-02",
+                "handover_notes": "Re-assigned airway bill",
+                "allow_rehandover": True,
+            },
+        )
+        self.assertEqual(r_rehandover.status_code, 200)
+        r_hist_handovers = await self.client.get(
+            f"/api/v1/admin/bookings/{b2_id}/handovers", headers=self.admin_headers
+        )
+        self.assertEqual(r_hist_handovers.status_code, 200)
+        self.assertEqual(len(r_hist_handovers.json()), 2)
+        self.assertFalse(r_hist_handovers.json()[0]["is_current"])
+        self.assertTrue(r_hist_handovers.json()[1]["is_current"])
+
         # Customer sees handover + inspection in tracking API
         r_track2 = await self.client.get(f"/api/v1/bookings/{b2_id}/tracking", headers=self.cust_a_headers)
         self.assertEqual(r_track2.status_code, 200)
         track2 = r_track2.json()
         self.assertEqual(track2["status"], "IN_TRANSIT")
-        self.assertEqual(track2["handover"]["consignment_number"], "AWB-2026-112233")
+        self.assertEqual(track2["handover"]["consignment_number"], "AWB-2026-998877")
+        self.assertEqual(len(track2["handover_history"]), 2)
         self.assertEqual(track2["handover"]["partner_name"], "DHL Express")
         self.assertIsNotNone(track2["pricing_breakdown"])
 

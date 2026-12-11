@@ -160,19 +160,36 @@ declare
   v_inspected public.bookings;
   v_audit_count integer;
   v_dup_rejected boolean := false;
+  v_price_tamper_rejected boolean := false;
 begin
+  -- 5-pre. Authorized assigned executive CANNOT submit a manipulated/incorrect p_final_price directly via RPC
+  begin
+    perform public.inspect_parcel_and_pickup(
+      'e0ca0187-87ef-44a6-9761-546340000001',
+      'd0ca0187-87ef-44a6-9761-546340000002',
+      2.80, 32.0, 22.0, 16.0, 'REPACKAGED', 1.00, 'Tampered price attempt', 'MINOR_WEAR', 'Should be rejected'
+    );
+  exception when insufficient_privilege then
+    v_price_tamper_rejected := true;
+  end;
+
+  if not v_price_tamper_rejected then
+    raise exception 'SECURITY VIOLATION: Assigned executive manipulated final_price directly via inspect_parcel_and_pickup RPC';
+  end if;
+
+  -- 5. Valid inspection computes canonical server-side final_price (438.96 INR)
   v_inspected := public.inspect_parcel_and_pickup(
     'e0ca0187-87ef-44a6-9761-546340000001',
     'd0ca0187-87ef-44a6-9761-546340000002',
-    2.80, 32.0, 22.0, 16.0, 'REPACKAGED', 510.00, 'Carefully re-taped', 'MINOR_WEAR', 'Outer box slightly dented, repackaged safely'
+    2.80, 32.0, 22.0, 16.0, 'REPACKAGED', null, 'Carefully re-taped', 'MINOR_WEAR', 'Outer box slightly dented, repackaged safely'
   );
 
   if v_inspected.status != 'PICKED_UP'
      or v_inspected.actual_weight_kg != 2.80
      or v_inspected.packaging_status != 'REPACKAGED'
      or v_inspected.packaging_condition != 'MINOR_WEAR'
-     or v_inspected.final_price != 510.00 then
-    raise exception 'TEST 5 FAILED: Parcel inspection values not recorded properly';
+     or v_inspected.final_price != 438.96 then
+    raise exception 'TEST 5 FAILED: Parcel inspection values or server-calculated price (expected 438.96, got %) mismatch', v_inspected.final_price;
   end if;
 
   select count(*) into v_audit_count
@@ -188,7 +205,7 @@ begin
     perform public.inspect_parcel_and_pickup(
       'e0ca0187-87ef-44a6-9761-546340000001',
       'd0ca0187-87ef-44a6-9761-546340000002',
-      2.90, 32.0, 22.0, 16.0, 'REPACKAGED', 520.00, null, 'INTACT', 'Duplicate inspection attempt'
+      2.90, 32.0, 22.0, 16.0, 'REPACKAGED', null, null, 'INTACT', 'Duplicate inspection attempt'
     );
   exception when others then
     v_dup_rejected := true;

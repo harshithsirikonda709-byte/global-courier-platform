@@ -394,6 +394,38 @@ async def get_booking_partner_handover(
         raise HTTPException(status_code=502, detail=f"Database query failed: {exc}")
 
 
+@router.get("/bookings/{booking_id}/handovers", response_model=list[PartnerHandoverResponse])
+async def list_booking_partner_handover_history(
+    booking_id: str,
+    token: str = Depends(bearer_token),
+    _admin: dict[str, Any] = Depends(require_admin),
+) -> list[PartnerHandoverResponse]:
+    """Retrieve the complete append-only partner handover audit history for a booking."""
+    validate_uuid(booking_id, "booking_id")
+    try:
+        client = SupabaseClient(get_settings())
+        rows = await client.list_booking_handovers(token, booking_id)
+        partner_cache: dict[str, dict[str, Any] | None] = {}
+        results: list[PartnerHandoverResponse] = []
+        for h_row in rows:
+            pid = str(h_row["partner_id"])
+            if pid not in partner_cache:
+                partner_cache[pid] = await client.get_courier_partner(token, pid)
+            partner = partner_cache[pid]
+            results.append(
+                PartnerHandoverResponse(
+                    **h_row,
+                    partner_code=partner.get("partner_code") if partner else None,
+                    partner_name=partner.get("name") if partner else None,
+                )
+            )
+        return results
+    except HTTPException:
+        raise
+    except SupabaseError as exc:
+        raise HTTPException(status_code=502, detail=f"Database query failed: {exc}")
+
+
 # =========================================================================
 # Phase 9: Admin Customer, Inspection & Operational Statistics Modules
 # =========================================================================

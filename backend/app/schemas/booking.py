@@ -1,7 +1,7 @@
 from datetime import date, datetime
 from enum import Enum
 from typing import Any
-from pydantic import BaseModel, EmailStr, Field
+from pydantic import BaseModel, ConfigDict, EmailStr, Field
 
 from app.schemas.validators import OptionalPhoneNumber, PhoneNumber
 
@@ -227,6 +227,8 @@ class PickupAcceptResponse(BaseModel):
 
 
 class ParcelInspectRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     actual_weight_kg: float = Field(gt=0, le=1000, description="Inspected dead weight in kilograms")
     actual_length_cm: float = Field(gt=0, le=500, description="Inspected length in centimeters")
     actual_width_cm: float = Field(gt=0, le=500, description="Inspected width in centimeters")
@@ -326,6 +328,10 @@ class PartnerHandoverRequest(BaseModel):
         default=True,
         description="Transition PICKED_UP booking to IN_TRANSIT upon partner handover",
     )
+    allow_rehandover: bool = Field(
+        default=False,
+        description="Set true only to supersede an existing handover while preserving prior audit history",
+    )
 
 
 class PartnerHandoverResponse(BaseModel):
@@ -339,6 +345,8 @@ class PartnerHandoverResponse(BaseModel):
     handed_over_by: str | None = None
     receipt_reference: str | None = None
     handover_notes: str | None = None
+    is_current: bool = True
+    superseded_at: datetime | None = None
     tracking_mode: str = "INTERMEDIARY_HANDOVER"
     created_at: datetime | None = None
     updated_at: datetime | None = None
@@ -363,6 +371,7 @@ class BookingTrackingResponse(BaseModel):
     history: list[BookingStatusHistoryItem] = Field(default_factory=list)
     inspection: ParcelInspectionRecordResponse | None = None
     handover: PartnerHandoverResponse | None = None
+    handover_history: list[PartnerHandoverResponse] = Field(default_factory=list)
     pricing_breakdown: dict[str, Any] | None = None
     tracking_source_note: str = (
         "Tracking reflects internal courier workflow states and recorded authorized partner handover details."

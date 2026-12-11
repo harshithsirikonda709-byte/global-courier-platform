@@ -126,6 +126,7 @@ declare
   v_accepted public.bookings;
   v_inspected public.bookings;
   v_cond text;
+  v_price_tamper_rejected boolean := false;
 begin
   v_accepted := public.accept_pickup_assignment(
     'f1ca0187-87ef-44a6-9761-546340000001',
@@ -135,14 +136,29 @@ begin
     raise exception 'TEST 2b FAILED: pickup_accepted_at not recorded';
   end if;
 
+  -- Assigned executive CANNOT submit a tampered final price via direct RPC call
+  begin
+    perform public.inspect_parcel_and_pickup(
+      'f1ca0187-87ef-44a6-9761-546340000001',
+      'f0ca0187-87ef-44a6-9761-546340000003',
+      2.75, 31.0, 21.0, 15.0, 'REPACKAGED', 1.00,
+      null, 'MINOR_WEAR', 'Tampered price', 'GOOD', 'Signed pickup receipt'
+    );
+  exception when insufficient_privilege then
+    v_price_tamper_rejected := true;
+  end;
+  if not v_price_tamper_rejected then
+    raise exception 'TEST 2b2 FAILED: Direct RPC allowed manipulated p_final_price';
+  end if;
+
   v_inspected := public.inspect_parcel_and_pickup(
     'f1ca0187-87ef-44a6-9761-546340000001',
     'f0ca0187-87ef-44a6-9761-546340000003',
-    2.75, 31.0, 21.0, 15.0, 'REPACKAGED', 510.00,
+    2.75, 31.0, 21.0, 15.0, 'REPACKAGED', null,
     null, 'MINOR_WEAR', 'Edge reinforced', 'GOOD', 'Signed pickup receipt'
   );
-  if v_inspected.status != 'PICKED_UP' or v_inspected.parcel_condition != 'GOOD' or v_inspected.pickup_completed_at is null then
-    raise exception 'TEST 2c FAILED: Inspect did not persist parcel_condition or pickup_completed_at';
+  if v_inspected.status != 'PICKED_UP' or v_inspected.parcel_condition != 'GOOD' or v_inspected.pickup_completed_at is null or v_inspected.final_price != 436.60 then
+    raise exception 'TEST 2c FAILED: Inspect did not persist parcel_condition, pickup_completed_at, or canonical final_price (got %)', v_inspected.final_price;
   end if;
 
   select parcel_condition into v_cond

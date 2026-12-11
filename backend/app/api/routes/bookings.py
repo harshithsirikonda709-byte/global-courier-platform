@@ -195,15 +195,24 @@ async def _build_tracking_response(
 
     inspection = ParcelInspectionRecordResponse(**inspection_rows[0]) if inspection_rows else None
     handover: PartnerHandoverResponse | None = None
+    handover_history: list[PartnerHandoverResponse] = []
     if row.get("courier_partner_id") or row.get("handed_over_at"):
-        handover_row = await client.get_booking_handover(token, booking_id)
-        if handover_row:
-            partner_row = await client.get_courier_partner(token, str(handover_row["partner_id"]))
-            handover = PartnerHandoverResponse(
-                **handover_row,
-                partner_code=partner_row.get("partner_code") if partner_row else None,
-                partner_name=partner_row.get("name") if partner_row else None,
+        handover_rows = await client.list_booking_handovers(token, booking_id)
+        partner_cache: dict[str, dict[str, Any] | None] = {}
+        for h_row in handover_rows:
+            pid = str(h_row["partner_id"])
+            if pid not in partner_cache:
+                partner_cache[pid] = await client.get_courier_partner(token, pid)
+            partner_row = partner_cache[pid]
+            handover_history.append(
+                PartnerHandoverResponse(
+                    **h_row,
+                    partner_code=partner_row.get("partner_code") if partner_row else None,
+                    partner_name=partner_row.get("name") if partner_row else None,
+                )
             )
+        active = [h for h in handover_history if h.is_current]
+        handover = active[-1] if active else (handover_history[-1] if handover_history else None)
 
     pricing_breakdown: dict[str, Any] | None = None
     if inspection is not None:
@@ -237,6 +246,7 @@ async def _build_tracking_response(
         history=history,
         inspection=inspection,
         handover=handover,
+        handover_history=handover_history,
         pricing_breakdown=pricing_breakdown,
         created_at=row["created_at"],
         updated_at=row["updated_at"],

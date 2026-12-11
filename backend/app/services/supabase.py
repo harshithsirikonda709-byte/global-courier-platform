@@ -369,6 +369,7 @@ class SupabaseClient:
                 "p_receipt_reference": record.get("receipt_reference"),
                 "p_handover_notes": record.get("handover_notes"),
                 "p_transition_to_in_transit": record.get("transition_to_in_transit", True),
+                "p_allow_rehandover": record.get("allow_rehandover", False),
             },
             access_token,
         )
@@ -378,9 +379,21 @@ class SupabaseClient:
 
     async def get_booking_handover(self, access_token: str, booking_id: str) -> dict[str, Any] | None:
         rows = await self._request(
-            "GET", f"/rest/v1/booking_handovers?booking_id=eq.{booking_id}&select=*", None, access_token
+            "GET",
+            f"/rest/v1/booking_handovers?booking_id=eq.{booking_id}&is_current=eq.true&order=handed_over_at.desc&limit=1&select=*",
+            None,
+            access_token,
         )
         return rows[0] if rows else None
+
+    async def list_booking_handovers(self, access_token: str, booking_id: str) -> list[dict[str, Any]]:
+        rows = await self._request(
+            "GET",
+            f"/rest/v1/booking_handovers?booking_id=eq.{booking_id}&select=*&order=handed_over_at.asc",
+            None,
+            access_token,
+        )
+        return rows or []
 
     async def list_all_customers(self, access_token: str) -> list[dict[str, Any]]:
         rows = await self._request(

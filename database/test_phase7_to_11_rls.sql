@@ -41,7 +41,7 @@ begin
   perform public.inspect_parcel_and_pickup(
     'c1ca0187-87ef-44a6-9761-546340000001',
     'c0ca0187-87ef-44a6-9761-546340000003',
-    3.2, 30.0, 20.0, 15.0, 'CUSTOM_CRATING', 650.00,
+    3.2, 30.0, 20.0, 15.0, 'CUSTOM_CRATING', null,
     null, 'INTACT', 'Crated safely', 'GOOD', 'Collected and sealed'
   );
 end;
@@ -70,9 +70,12 @@ select set_config('request.jwt.claims', '{"sub":"c0ca0187-87ef-44a6-9761-5463400
 do $$
 declare
   v_partner public.courier_partners;
+  v_partner2 public.courier_partners;
   v_handover public.booking_handovers;
   v_booking public.bookings;
   v_cust_count int;
+  v_handover_count int;
+  v_overwrite_blocked boolean := false;
 begin
   select count(*) into v_cust_count
   from public.customer_profiles
@@ -84,6 +87,9 @@ begin
   v_partner := public.register_courier_partner(
     'DHL-PILOT', 'DHL Express Pilot', 'Hub Desk', '+919876540999', 'hub@partner.invalid', array['IN-SG','IN-AE'], true
   );
+  v_partner2 := public.register_courier_partner(
+    'FEDEX-ALT', 'FedEx Alt Pilot', 'Alt Desk', '+919876540888', 'alt@partner.invalid', array['IN-US'], true
+  );
 
   v_handover := public.record_partner_handover(
     'c1ca0187-87ef-44a6-9761-546340000001',
@@ -92,12 +98,61 @@ begin
     now(),
     'RCPT-2026-001',
     'Handed over at Hyderabad hub',
-    true
+    true,
+    false
   );
 
   select * into v_booking from public.bookings where id = 'c1ca0187-87ef-44a6-9761-546340000001';
   if v_booking.status != 'IN_TRANSIT' or v_booking.partner_consignment_number != 'AWB-99887766' then
     raise exception 'TEST 2b FAILED: Partner handover did not transition booking or persist consignment number';
+  end if;
+
+  -- Implicit overwrite of active handover MUST fail unless p_allow_rehandover=true
+  begin
+    perform public.record_partner_handover(
+      'c1ca0187-87ef-44a6-9761-546340000001',
+      v_partner2.id,
+      'AWB-OVERWRITE-000',
+      now(),
+      'RCPT-BAD',
+      'Accidental overwrite',
+      false,
+      false
+    );
+  exception when others then
+    v_overwrite_blocked := true;
+  end;
+  if not v_overwrite_blocked then
+    raise exception 'TEST 2b-audit FAILED: Implicit handover overwrite succeeded';
+  end if;
+
+  -- Explicit re-handover preserves previous record (is_current=false) and appends new row (is_current=true)
+  perform public.record_partner_handover(
+    'c1ca0187-87ef-44a6-9761-546340000001',
+    v_partner2.id,
+    'AWB-77665544',
+    now(),
+    'RCPT-2026-002',
+    'Re-routed to alternate partner',
+    false,
+    true
+  );
+
+  select count(*) into v_handover_count
+  from public.booking_handovers
+  where booking_id = 'c1ca0187-87ef-44a6-9761-546340000001';
+  if v_handover_count != 2 then
+    raise exception 'TEST 2b-audit FAILED: Expected 2 preserved handover rows, found %', v_handover_count;
+  end if;
+
+  if not exists (
+    select 1 from public.booking_handovers
+    where booking_id = 'c1ca0187-87ef-44a6-9761-546340000001'
+      and consignment_number = 'AWB-99887766'
+      and is_current = false
+      and superseded_at is not null
+  ) then
+    raise exception 'TEST 2b-audit FAILED: Original handover record was overwritten or lost';
   end if;
 
   -- Admin progresses workflow without needing driver session

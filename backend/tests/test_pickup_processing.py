@@ -703,6 +703,23 @@ class PickupProcessingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(rpc_body["p_parcel_condition"], "GOOD")
         self.assertEqual(rpc_body["p_pickup_completion_notes"], "Collected from sender with signed receipt")
 
+    async def test_client_cannot_inject_final_price_in_inspect_api(self):
+        """Inspection API rejects any client-supplied final_price override (422) before RPC runs."""
+        res = await self.client.post(
+            f"/api/v1/driver/bookings/{self.booking_id}/inspect",
+            headers=self.driver_headers,
+            json={
+                "actual_weight_kg": 2.5,
+                "actual_length_cm": 35.0,
+                "actual_width_cm": 25.0,
+                "actual_height_cm": 10.0,
+                "packaging_status": "ORIGINAL",
+                "final_price": 0.01,
+            },
+        )
+        self.assertEqual(res.status_code, 422)
+        self.request.assert_not_called()
+
 
 class SupabaseClientHardeningTests(unittest.IsolatedAsyncioTestCase):
     async def test_supabase_client_non_json_error_handled_cleanly(self):

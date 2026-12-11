@@ -325,13 +325,34 @@ async def run_live_security_checks():
                 json={
                     "p_booking_id": race_booking_id, "p_driver_id": uid_exec3,
                     "p_actual_weight": 2.5, "p_actual_length": 30, "p_actual_width": 20, "p_actual_height": 15,
-                    "p_packaging_status": "ORIGINAL", "p_final_price": 424.80,
+                    "p_packaging_status": "ORIGINAL",
                 },
             )
             assert r_deactivated_rpc.status_code in (401, 403), f"Deactivated exec was not rejected: {r_deactivated_rpc.status_code} {r_deactivated_rpc.text}"
             print("[PASS] 8a. Live PostgREST rejected unassigned & deactivated executives (401/403)")
 
-            # 8b. Fire two simultaneous HTTP sessions to inspect_parcel_and_pickup
+            # 8a-2. Verify assigned active executive CANNOT submit a tampered final price directly to RPC
+            exec1_headers = {**base_headers, "Authorization": f"Bearer {tok_exec1}"}
+            r_tampered_price = await client.post(
+                f"{base_url}/rest/v1/rpc/inspect_parcel_and_pickup",
+                headers=exec1_headers,
+                json={
+                    "p_booking_id": race_booking_id,
+                    "p_driver_id": uid_exec1,
+                    "p_actual_weight": 2.8,
+                    "p_actual_length": 32,
+                    "p_actual_width": 22,
+                    "p_actual_height": 16,
+                    "p_packaging_status": "REPACKAGED",
+                    "p_final_price": 0.01,
+                },
+            )
+            assert r_tampered_price.status_code in (401, 403), (
+                f"Manipulated p_final_price was NOT rejected via direct RPC! Got {r_tampered_price.status_code} {r_tampered_price.text}"
+            )
+            print("[PASS] 8a-2. Direct PostgREST RPC rejected manipulated final_price (403)")
+
+            # 8b. Fire two simultaneous HTTP sessions to inspect_parcel_and_pickup (server computes canonical final_price)
             inspect_body = {
                 "p_booking_id": race_booking_id,
                 "p_driver_id": uid_exec1,
@@ -340,11 +361,9 @@ async def run_live_security_checks():
                 "p_actual_width": 22,
                 "p_actual_height": 16,
                 "p_packaging_status": "REPACKAGED",
-                "p_final_price": 510.00,
                 "p_packaging_condition": "MINOR_WEAR",
                 "p_inspection_notes": "Concurrent session race test",
             }
-            exec1_headers = {**base_headers, "Authorization": f"Bearer {tok_exec1}"}
 
             async def call_inspect():
                 async with httpx.AsyncClient(timeout=20) as c_sess:
