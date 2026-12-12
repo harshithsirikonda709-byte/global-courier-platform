@@ -2,18 +2,20 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 
-from app.api.deps import bearer_token, current_user_id, require_driver
+from app.api.deps import bearer_token, current_user_id, get_user_role, require_driver
 from app.api.routes.bookings import to_booking_response
 from app.core.config import get_settings
 from app.schemas.booking import (
     BookingListResponse,
-    BookingResponse,
     BookingStatus,
     BookingStatusUpdateRequest,
     BookingStatusUpdateResponse,
     ParcelCategory,
+    ParcelInspectionRecordResponse,
     ParcelInspectRequest,
     ParcelInspectResponse,
+    PickupExecutiveResponse,
+    PickupExecutiveUpdateRequest,
 )
 from app.services.pricing import calculate_pricing
 from app.services.supabase import SupabaseClient, SupabaseError
@@ -21,20 +23,45 @@ from app.services.supabase import SupabaseClient, SupabaseError
 router = APIRouter(prefix="/driver", tags=["Pickup Executive & Driver Operations"])
 
 
+async def _verify_active_executive_or_admin(
+    client: SupabaseClient,
+    token: str,
+    driver_id: str,
+    driver_claims: dict[str, Any],
+) -> tuple[bool, dict[str, Any] | None]:
+    """Verify non-admin executives hold an active record in public.pickup_executives."""
+    caller_role = get_user_role(driver_claims)
+    is_admin = caller_role in ("admin", "service_role")
+    if is_admin:
+        return True, None
+
+    exec_profile = await client.get_executive_profile(token, driver_id)
+    if not exec_profile or not exec_profile.get("is_active"):
+        raise HTTPException(
+            status_code=403,
+            detail="Forbidden: Pickup executive account is inactive or unregistered",
+        )
+    return False, exec_profile
+
+
 @router.get("/bookings", response_model=BookingListResponse)
 async def list_assigned_bookings(
     status_filter: BookingStatus | None = Query(default=None, alias="status", description="Filter by booking status"),
     token: str = Depends(bearer_token),
     driver_id: str = Depends(current_user_id),
-    _driver: dict[str, Any] = Depends(require_driver),
+    driver_claims: dict[str, Any] = Depends(require_driver),
 ) -> BookingListResponse:
-    """List all courier bookings assigned to the authenticated pickup executive."""
+    """List all courier bookings assigned to the authenticated active pickup executive."""
+    client = SupabaseClient(get_settings())
     try:
-        rows = await SupabaseClient(get_settings()).list_driver_bookings(
+        await _verify_active_executive_or_admin(client, token, driver_id, driver_claims)
+        rows = await client.list_driver_bookings(
             token, driver_id, status=status_filter.value if status_filter else None
         )
         items = [to_booking_response(row) for row in rows]
         return BookingListResponse(items=items, total=len(items))
+    except HTTPException:
+        raise
     except SupabaseError as exc:
         raise HTTPException(status_code=502, detail=f"Database query failed: {exc}")
 
@@ -45,7 +72,7 @@ async def inspect_parcel(
     data: ParcelInspectRequest,
     token: str = Depends(bearer_token),
     driver_id: str = Depends(current_user_id),
-    _driver: dict[str, Any] = Depends(require_driver),
+    driver_claims: dict[str, Any] = Depends(require_driver),
 ) -> ParcelInspectResponse:
     """Record physical parcel inspection measurements upon pickup and calculate final price.
 
@@ -54,12 +81,17 @@ async def inspect_parcel(
     """
     client = SupabaseClient(get_settings())
     try:
+        is_admin, _ = await _verify_active_executive_or_admin(client, token, driver_id, driver_claims)
+
         # Retrieve booking to inspect current state, category, and locations
         booking = await client.get_booking_admin(token, booking_id)
         if not booking:
             raise HTTPException(status_code=404, detail="Booking not found")
 
-        if str(booking.get("assigned_driver_id")) != driver_id:
+        assigned_driver = booking.get("assigned_driver_id")
+        if not assigned_driver:
+            raise HTTPException(status_code=403, detail="Forbidden: Booking has no assigned pickup executive")
+        if not is_admin and str(assigned_driver) != driver_id:
             raise HTTPException(status_code=403, detail="Forbidden: Booking is not assigned to you")
 
         current_status = booking.get("status")
@@ -85,11 +117,11 @@ async def inspect_parcel(
             receiver_state=receiver_state,
         )
 
-        # Call database RPC
+        # Call concurrency-safe database RPC
         updated_row = await client.inspect_parcel_and_pickup(
             access_token=token,
             booking_id=booking_id,
-            driver_id=driver_id,
+            driver_id=str(assigned_driver) if is_admin else driver_id,
             actual_weight=data.actual_weight_kg,
             actual_length=data.actual_length_cm,
             actual_width=data.actual_width_cm,
@@ -97,6 +129,8 @@ async def inspect_parcel(
             packaging_status=data.packaging_status.value,
             final_price=pricing.total_price,
             special_instructions=data.special_instructions,
+            packaging_condition=data.packaging_condition.value,
+            inspection_notes=data.inspection_notes,
         )
 
         return ParcelInspectResponse(
@@ -108,6 +142,8 @@ async def inspect_parcel(
             actual_width_cm=float(updated_row["actual_width_cm"]),
             actual_height_cm=float(updated_row["actual_height_cm"]),
             packaging_status=str(updated_row["packaging_status"]),
+            packaging_condition=str(updated_row.get("packaging_condition") or data.packaging_condition.value),
+            inspection_notes=updated_row.get("inspection_notes", data.inspection_notes),
             final_price=float(updated_row["final_price"]),
             message="Parcel inspection completed and final price computed successfully",
         )
@@ -123,44 +159,62 @@ async def update_delivery_status(
     data: BookingStatusUpdateRequest,
     token: str = Depends(bearer_token),
     driver_id: str = Depends(current_user_id),
-    _driver: dict[str, Any] = Depends(require_driver),
+    driver_claims: dict[str, Any] = Depends(require_driver),
 ) -> BookingStatusUpdateResponse:
     """Transition courier booking delivery status along the delivery lifecycle.
 
-    Supported transitions:
+    Supported transitions for pickup executives:
     - PICKED_UP -> IN_TRANSIT
     - IN_TRANSIT -> OUT_FOR_DELIVERY
     - OUT_FOR_DELIVERY -> DELIVERED
+
+    Only administrators can transition post-pickup bookings to CANCELLED.
     """
     client = SupabaseClient(get_settings())
     try:
+        is_admin, _ = await _verify_active_executive_or_admin(client, token, driver_id, driver_claims)
+
+        if data.status == BookingStatus.CANCELLED and not is_admin:
+            raise HTTPException(
+                status_code=403,
+                detail="Forbidden: Only administrators can cancel post-pickup shipments",
+            )
+
         booking = await client.get_booking_admin(token, booking_id)
         if not booking:
             raise HTTPException(status_code=404, detail="Booking not found")
 
-        if str(booking.get("assigned_driver_id")) != driver_id:
+        if not is_admin and str(booking.get("assigned_driver_id")) != driver_id:
             raise HTTPException(status_code=403, detail="Forbidden: Booking is not assigned to you")
 
         current_status = booking.get("status")
 
-        # Validate workflow transitions
-        valid_transitions = {
+        # Validate workflow transitions strictly by role
+        executive_transitions = {
+            BookingStatus.PICKED_UP.value: [BookingStatus.IN_TRANSIT.value],
+            BookingStatus.IN_TRANSIT.value: [BookingStatus.OUT_FOR_DELIVERY.value],
+            BookingStatus.OUT_FOR_DELIVERY.value: [BookingStatus.DELIVERED.value],
+        }
+        admin_transitions = {
+            BookingStatus.PICKUP_ASSIGNED.value: [BookingStatus.CANCELLED.value],
             BookingStatus.PICKED_UP.value: [BookingStatus.IN_TRANSIT.value, BookingStatus.CANCELLED.value],
             BookingStatus.IN_TRANSIT.value: [BookingStatus.OUT_FOR_DELIVERY.value, BookingStatus.CANCELLED.value],
             BookingStatus.OUT_FOR_DELIVERY.value: [BookingStatus.DELIVERED.value, BookingStatus.CANCELLED.value],
         }
 
-        allowed_next = valid_transitions.get(current_status, [])
+        allowed_map = admin_transitions if is_admin else executive_transitions
+        allowed_next = allowed_map.get(current_status, [])
         if data.status.value not in allowed_next:
             raise HTTPException(
                 status_code=400,
                 detail=f"Invalid status transition from '{current_status}' to '{data.status.value}'. Allowed: {allowed_next}",
             )
 
+        target_driver_id = str(booking.get("assigned_driver_id") or driver_id)
         updated_row = await client.update_booking_workflow_status(
             access_token=token,
             booking_id=booking_id,
-            driver_id=driver_id,
+            driver_id=target_driver_id,
             new_status=data.status.value,
         )
 
@@ -175,3 +229,76 @@ async def update_delivery_status(
         raise
     except SupabaseError as exc:
         raise HTTPException(status_code=502, detail=f"Failed to update booking status: {exc}")
+
+
+@router.get("/profile", response_model=PickupExecutiveResponse)
+async def get_driver_profile(
+    token: str = Depends(bearer_token),
+    driver_id: str = Depends(current_user_id),
+    driver_claims: dict[str, Any] = Depends(require_driver),
+) -> PickupExecutiveResponse:
+    """Retrieve the authenticated pickup executive's profile."""
+    client = SupabaseClient(get_settings())
+    try:
+        is_admin, exec_profile = await _verify_active_executive_or_admin(client, token, driver_id, driver_claims)
+        row = await client.get_executive_profile(token, driver_id) if is_admin else exec_profile
+        if not row:
+            raise HTTPException(status_code=404, detail="Pickup executive profile not found")
+        return PickupExecutiveResponse(**row)
+    except HTTPException:
+        raise
+    except SupabaseError as exc:
+        raise HTTPException(status_code=502, detail=f"Database query failed: {exc}")
+
+
+@router.put("/profile", response_model=PickupExecutiveResponse)
+async def update_driver_profile(
+    data: PickupExecutiveUpdateRequest,
+    token: str = Depends(bearer_token),
+    driver_id: str = Depends(current_user_id),
+    driver_claims: dict[str, Any] = Depends(require_driver),
+) -> PickupExecutiveResponse:
+    """Update permitted contact and vehicle details of the authenticated active pickup executive."""
+    client = SupabaseClient(get_settings())
+    try:
+        await _verify_active_executive_or_admin(client, token, driver_id, driver_claims)
+        row = await client.update_executive_profile(
+            token,
+            driver_id,
+            {
+                "phone": data.phone,
+                "vehicle_type": data.vehicle_type.value,
+                "vehicle_number": data.vehicle_number,
+            },
+        )
+        if not row:
+            raise HTTPException(status_code=404, detail="Pickup executive profile not found or inactive")
+        return PickupExecutiveResponse(**row)
+    except HTTPException:
+        raise
+    except SupabaseError as exc:
+        raise HTTPException(status_code=502, detail=f"Failed to update pickup executive profile: {exc}")
+
+
+@router.get("/bookings/{booking_id}/inspections", response_model=list[ParcelInspectionRecordResponse])
+async def get_driver_booking_inspections(
+    booking_id: str,
+    token: str = Depends(bearer_token),
+    driver_id: str = Depends(current_user_id),
+    driver_claims: dict[str, Any] = Depends(require_driver),
+) -> list[ParcelInspectionRecordResponse]:
+    """Retrieve parcel inspection records for a booking assigned to the executive."""
+    client = SupabaseClient(get_settings())
+    try:
+        is_admin, _ = await _verify_active_executive_or_admin(client, token, driver_id, driver_claims)
+        booking = await client.get_booking_admin(token, booking_id)
+        if not booking:
+            raise HTTPException(status_code=404, detail="Booking not found")
+        if not is_admin and str(booking.get("assigned_driver_id")) != driver_id:
+            raise HTTPException(status_code=403, detail="Forbidden: Booking is not assigned to you")
+        rows = await client.list_parcel_inspections(token, booking_id)
+        return [ParcelInspectionRecordResponse(**row) for row in rows]
+    except HTTPException:
+        raise
+    except SupabaseError as exc:
+        raise HTTPException(status_code=502, detail=f"Database query failed: {exc}")

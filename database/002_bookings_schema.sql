@@ -74,12 +74,15 @@ alter table public.bookings enable row level security;
 create or replace function public.handle_booking_updated_at()
 returns trigger
 language plpgsql
+set search_path = ''
 as $$
 begin
   new.updated_at = now();
   return new;
 end;
 $$;
+
+revoke all on function public.handle_booking_updated_at() from public, anon, authenticated;
 
 drop trigger if exists set_booking_updated_at on public.bookings;
 create trigger set_booking_updated_at
@@ -99,6 +102,10 @@ as $$
 declare
   v_booking public.bookings;
 begin
+  if auth.uid() is null then
+    raise exception 'Authentication required' using errcode = '42501';
+  end if;
+
   update public.bookings
   set status = 'CANCELLED'
   where id = booking_id
@@ -123,16 +130,28 @@ drop policy if exists "Customers update their own bookings" on public.bookings;
 create policy "Customers view their own bookings" on public.bookings
   for select to authenticated using (auth.uid() = customer_id);
 
--- 2. Customers can only insert bookings belonging to themselves
+-- 2. Customers can only insert bookings belonging to themselves with initial status
 create policy "Customers create their own bookings" on public.bookings
-  for insert to authenticated with check (auth.uid() = customer_id);
+  for insert to authenticated with check (
+    auth.uid() = customer_id
+    and status = 'PENDING_PICKUP'
+    and assigned_driver_id is null
+    and actual_weight_kg is null
+    and actual_length_cm is null
+    and actual_width_cm is null
+    and actual_height_cm is null
+    and packaging_status is null
+    and final_price is null
+  );
 
--- 3. Customers can only update their own bookings
+-- 3. Customers can only update their own editable bookings prior to pickup
 create policy "Customers update their own bookings" on public.bookings
-  for update to authenticated using (auth.uid() = customer_id) with check (auth.uid() = customer_id);
+  for update to authenticated
+  using (auth.uid() = customer_id and status in ('PENDING_PICKUP', 'PICKUP_ASSIGNED'))
+  with check (auth.uid() = customer_id and status in ('PENDING_PICKUP', 'PICKUP_ASSIGNED'));
 
 -- Access grants:
--- Revoke all permissions from public and anon
+-- Revoke all permissions from public, anon, and authenticated
 revoke all on public.bookings from public, anon, authenticated;
 
 -- Customers can view and insert their own bookings
@@ -140,7 +159,8 @@ grant select, insert on public.bookings to authenticated;
 
 -- Customers can ONLY update permitted non-sensitive fields.
 -- Sensitive fields (status, assigned_driver_id, actual_weight_kg, actual_length_cm, actual_width_cm,
--- actual_height_cm, packaging_status, estimated_price, final_price, parcel_category, created_at, updated_at)
+-- actual_height_cm, packaging_status, estimated_price, final_price, parcel_category,
+-- length_cm, width_cm, height_cm, estimated_weight_kg, tracking_number, customer_id, created_at, updated_at)
 -- CANNOT be modified by customers directly.
 grant update (
   pickup_name,
@@ -166,11 +186,11 @@ grant update (
   special_instructions
 ) on public.bookings to authenticated;
 
--- Grant execution of cancel RPC to authenticated users
-grant execute on function public.cancel_customer_booking(uuid) to authenticated;
+-- Revoke default PUBLIC execute grant and grant only to authenticated and service_role
+revoke all on function public.cancel_customer_booking(uuid) from public, anon;
+grant execute on function public.cancel_customer_booking(uuid) to authenticated, service_role;
 
 -- Grant full operational privileges to service_role (for backend administrative & pickup executive tasks)
 grant all on public.bookings to service_role;
-grant execute on function public.cancel_customer_booking(uuid) to service_role;
 
 commit;
